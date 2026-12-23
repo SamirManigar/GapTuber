@@ -428,3 +428,77 @@ export const paymentEvents = pgTable("payment_events", {
 ]);
 
 export type PaymentEvent = typeof paymentEvents.$inferSelect;
+
+// ─── Paddle checkout intents (secure ownership claim) ───────────────────────
+// Browser custom_data is not authenticated, so checkout carries only an
+// opaque single-use intent token. Only its SHA-256 hash is stored; the
+// webhook resolves user/plan/price from this row and consumes it
+// atomically with the grant.
+export const checkoutIntents = pgTable("checkout_intents", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tokenHash: text("token_hash").notNull(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    plan: text("plan").notNull(),
+    priceId: text("price_id").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    paddleTransactionId: text("paddle_transaction_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    uniqueIndex("checkout_intents_token_hash_unique").on(table.tokenHash),
+    index("checkout_intents_user_idx").on(table.userId),
+]);
+
+export type CheckoutIntent = typeof checkoutIntents.$inferSelect;
+
+// ─── Purchase-specific entitlements ─────────────────────────────────────────
+// One row per subscription or one-time purchase. users.tier is a cache of
+// the recomputed effective tier across active entitlements, so refunding
+// one purchase never revokes unrelated access. Legacy tiers with no
+// entitlement rows are grandfathered (never recomputed away).
+export const entitlements = pgTable("entitlements", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    source: text("source").notNull(), // paddle_subscription | paddle_one_time | legacy
+    plan: text("plan").notNull(),
+    tier: text("tier").notNull(),
+    paddleSubscriptionId: text("paddle_subscription_id"),
+    paddleTransactionId: text("paddle_transaction_id"),
+    // active | canceled_pending | expired | paused | past_due | refunded | chargeback
+    status: text("status").notNull().default("active"),
+    currentPeriodEndsAt: timestamp("current_period_ends_at", { withTimezone: true }),
+    creditsGranted: integer("credits_granted").notNull().default(0),
+    creditsRevoked: integer("credits_revoked").notNull().default(0),
+    lastEventAt: timestamp("last_event_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    uniqueIndex("entitlements_subscription_unique").on(table.paddleSubscriptionId),
+    uniqueIndex("entitlements_transaction_unique").on(table.paddleTransactionId),
+    index("entitlements_user_idx").on(table.userId),
+]);
+
+export type Entitlement = typeof entitlements.$inferSelect;
+
+// ─── Pending / manual-review adjustments ────────────────────────────────────
+// Adjustments can arrive before the original transaction grant is recorded
+// (no ordering guarantee). They are parked here and applied exactly once
+// when the grant lands; unidentifiable reversals go to manual_review.
+export const pendingAdjustments = pgTable("pending_adjustments", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    adjustmentId: text("adjustment_id").notNull(),
+    transactionId: text("transaction_id").notNull(),
+    action: text("action").notNull(),
+    amount: integer("amount"),
+    currency: text("currency"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }),
+    status: text("status").notNull().default("pending"), // pending | applied | manual_review
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    appliedAt: timestamp("applied_at", { withTimezone: true }),
+}, (table) => [
+    uniqueIndex("pending_adjustments_adjustment_unique").on(table.adjustmentId),
+    index("pending_adjustments_txn_idx").on(table.transactionId),
+    index("pending_adjustments_status_idx").on(table.status),
+]);
+
+export type PendingAdjustment = typeof pendingAdjustments.$inferSelect;

@@ -43,7 +43,7 @@ export function PricingModal({
                 clientToken: string;
                 priceId: string;
                 customer: { email: string; id?: string };
-                customData: { user_id: string; plan: Plan };
+                customData: { intent: string };
             };
 
             if (!paddlePromise) {

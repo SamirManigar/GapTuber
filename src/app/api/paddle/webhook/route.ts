@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getPaddleConfig, missingPaddleEnvNames } from "@/lib/payments/plans";
 import { processPaddleWebhook } from "@/lib/payments/paddle";
 import {
-    drizzleEntitlementStore, getUserBilling, findUserByPaddleIds, findGrantByTransaction,
+    drizzlePaymentStore, getUserBilling, findUserByPaddleIds,
 } from "@/lib/payments/store";
 
 // Paddle webhook: exact raw body + Paddle-Signature verification,
@@ -19,8 +19,8 @@ export async function POST(req: NextRequest) {
     try {
         const result = await processPaddleWebhook(
             {
-                store: drizzleEntitlementStore, config,
-                getUserBilling, findUserByPaddleIds, findGrantByTransaction,
+                store: drizzlePaymentStore, config,
+                getUserBilling, findUserByPaddleIds,
             },
             rawBody, signature,
         );

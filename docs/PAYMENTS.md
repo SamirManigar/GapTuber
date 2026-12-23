@@ -9,27 +9,53 @@ still runs the previous code until the owner approves merge + deploy.
 ## Architecture
 
 - `POST /api/paddle/checkout` (auth, rate-limited): client sends a plan key
-  only. Server returns the authoritative Paddle Price ID, client token,
-  environment, customer email/id and `customData {user_id, plan}`.
+  only. Server creates a **checkout intent** — a cryptographically random
+  single-use token stored as SHA-256 hash against the authenticated user,
+  server-defined plan, expected Paddle Price ID and 30-minute expiry —
+  and returns the Price ID, client token, environment, customer email/id
+  and `customData {intent}`. No `user_id`/`plan` ownership claim ever
+  travels through the browser; any such fields in webhook `custom_data`
+  are ignored entirely.
 - PricingModal opens Paddle.js overlay checkout (`@paddle/paddle-js`) for
   every region. Checkout completion grants nothing; the webhook confirms.
 - `POST /api/paddle/webhook`: exact raw body, `Paddle-Signature`
   HMAC-SHA256 over `ts:rawBody`, 5-second timestamp tolerance (official SDK
   default), timing-safe compare, multiple `h1` values supported.
+  - Ownership: first purchases resolve user/plan/price from the stored
+    intent, verify the transaction item price and customer association,
+    and consume the intent atomically with the grant. Expired, reused,
+    unknown or mismatched intents are recorded (`rejected_intent_*`),
+    acked, and never grant. Renewals (no intent) resolve only via the
+    stored Paddle subscription/customer binding.
   - Idempotency: `payment_events` unique `(provider, event_key)` claimed in
-    the same transaction as the entitlement mutation. Grants key on
+    the same transaction as the mutation. Grants key on
     `txn:<transaction_id>` (exactly once per paid billing period);
     other events key on Paddle `event_id`.
-  - Ordering: subscription state applies only when `occurred_at` is newer
-    than `users.paddle_last_event_at` (guarded in the UPDATE itself).
-  - `transaction.completed` grants credits/tier after validating the item
-    Price ID against server config and the user/customer association.
+  - Entitlements are purchase-specific (`entitlements` table, one row per
+    subscription or one-time purchase). `users.tier` is a cache of the
+    recomputed effective tier across active entitlements, so refunding
+    one purchase never revokes unrelated subscription/lifetime access.
+    Legacy tiers with no entitlement rows are grandfathered.
+  - Ordering: `occurred_at` guards every entitlement-affecting update
+    (transaction, subscription, adjustment). A stale
+    `transaction.completed` still credits its paid period exactly once
+    but cannot overwrite newer subscription status/tier/period state.
   - `transaction.payment_failed` records only. `subscription.*` syncs
-    tier/status (cancel keeps tier until period end, then expiry
+    entitlement status (cancel keeps tier until period end, then expiry
     downgrades; past_due keeps tier during recovery; paused downgrades).
   - `adjustment.*` refunds/chargebacks revoke only the original
-    transaction's credits, proportionally and cumulative-capped; full
-    refund/chargeback downgrades tier.
+    transaction's credits, proportionally and cumulative-capped in the
+    same transaction (duplicate/concurrent adjustments deduct once).
+    An adjustment arriving before its grant is recorded is parked in
+    `pending_adjustments` (acked, not rejected) and applied exactly once
+    when the grant lands.
+  - Chargeback reversals: Paddle creates a new adjustment with
+    `action: chargeback_reverse` on the same transaction and marks the
+    original chargeback adjustment `reversed`. Both signals are handled
+    and deduped; restore is limited to the affected purchase's deducted
+    credits/entitlement. A reversal with no recorded original chargeback
+    goes to `pending_adjustments` with status `manual_review` for owner
+    review — check that queue after any dispute activity.
 - `POST /api/paddle/portal` (auth): mints a fresh customer portal session
   server-side from the stored `paddle_customer_id`. IDs never come from
   client input.
@@ -81,12 +107,13 @@ before any Live step.
 
 ## Database
 
-Migration `drizzle/0004_mature_exodus.sql` (additive only, no drops):
-`users.paddle_customer_id`, `paddle_subscription_id`,
-`paddle_subscription_status`, `paddle_current_period_ends_at`,
-`paddle_last_event_at`; `payment_events.paddle_transaction_id`,
-`occurred_at` + index. Apply migrations 0003+0004 before deploying this
-code, or grants fail safely (webhook 500 → Paddle retries).
+Migrations are additive only (no drops): `0003` `payment_events`,
+`0004` `users.paddle_*` sync columns + `payment_events` transaction/
+occurred_at, `0005` `checkout_intents`, `entitlements` and
+`pending_adjustments` tables. Apply migrations 0003-0005 before deploying
+this code, or grants fail safely (webhook 500 → Paddle retries).
+Operational queues: `pending_adjustments` rows stuck in `pending` mean a
+grant never arrived; `manual_review` rows need owner action.
 
 ## Legacy customer transition (Razorpay / Lemon Squeezy)
 

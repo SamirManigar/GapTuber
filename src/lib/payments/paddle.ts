@@ -1,9 +1,12 @@
 // Paddle core logic (dependency-injected, unit-testable, no network in tests).
 //
 // Delivery contract (official Paddle docs): at-least-once delivery, same
-// event_id on retries, no ordering guarantee. Grants dedupe on the
-// transaction id, subscription state applies only from newer occurred_at,
-// and every side effect is claimed transactionally in payment_events.
+// event_id on retries, no ordering guarantee. Ownership comes only from
+// a server-issued single-use checkout intent or a stored Paddle
+// subscription/customer binding — browser custom_data user_id/plan are
+// ignored entirely. Grants dedupe on transaction id, entitlement state
+// is purchase-specific, occurred_at guards every sync update, and
+// adjustments arriving before their grant are parked and applied once.
 
 import crypto from "crypto";
 import {
@@ -11,20 +14,20 @@ import {
     type PaddleConfig, type PlanDefinition, type PlanKey,
 } from "./plans";
 import {
+    CHECKOUT_INTENT_TTL_MS, hashCheckoutIntentToken, newCheckoutIntentToken,
     timingSafeHexEqual,
-    type EntitlementStore, type PaymentEventRecord, type UserPatch,
+    type EntitlementStatus, type PaymentEventRecord, type PaymentStore,
 } from "./entitlements";
-import type { GrantRecord, UserBilling } from "./store";
+import type { UserBilling } from "./store";
 
 export interface PaddleDeps {
-    store: EntitlementStore;
+    store: PaymentStore;
     config: PaddleConfig;
     getUserBilling: (userId: string) => Promise<UserBilling | null>;
     findUserByPaddleIds: (ids: {
         subscriptionId?: string | null;
         customerId?: string | null;
     }) => Promise<UserBilling | null>;
-    findGrantByTransaction: (transactionId: string) => Promise<GrantRecord | null>;
     now?: () => number;
 }
 
@@ -64,7 +67,7 @@ export function verifyPaddleSignature(
     return hashes.some((h) => timingSafeHexEqual(expected, h));
 }
 
-// ─── Event shapes (subset of Paddle webhook payloads) ────────────────────────
+// ─── Event shapes ────────────────────────────────────────────────────────────
 
 interface PaddleItem {
     price?: { id?: string } | null;
@@ -81,7 +84,9 @@ export interface PaddleEvent {
         customer_id?: string | null;
         subscription_id?: string | null;
         transaction_id?: string | null;
-        custom_data?: { user_id?: string; plan?: string } | null;
+        // Only `intent` is read. user_id/plan in custom_data are
+        // browser-supplied and deliberately ignored.
+        custom_data?: { intent?: string; user_id?: string; plan?: string } | null;
         items?: PaddleItem[];
         details?: { totals?: { total?: string; currency_code?: string } } | null;
         totals?: { total?: string; currency_code?: string } | null;
@@ -122,34 +127,37 @@ function eventRecord(
     };
 }
 
-/** Resolve the GapTuber user: custom_data first, then stored Paddle ids. */
-async function resolveUser(
-    deps: PaddleDeps, event: PaddleEvent,
-): Promise<{ user: UserBilling | null; mismatch: boolean }> {
-    const d = event.data;
-    const customUserId = str(d.custom_data?.user_id);
-    const byIds = await deps.findUserByPaddleIds({
-        subscriptionId: str(d.subscription_id) ?? (event.event_type.startsWith("subscription.") ? str(d.id) : null),
-        customerId: str(d.customer_id),
-    });
-    if (customUserId) {
-        const user = await deps.getUserBilling(customUserId);
-        if (!user) return { user: null, mismatch: false };
-        // Customer association mismatch: this Paddle customer belongs to
-        // a different GapTuber user, or the user is bound to another customer.
-        if (byIds && byIds.id !== user.id) return { user: null, mismatch: true };
-        if (
-            user.paddleCustomerId && str(d.customer_id) &&
-            user.paddleCustomerId !== str(d.customer_id)
-        ) return { user: null, mismatch: true };
-        return { user, mismatch: false };
-    }
-    return { user: byIds, mismatch: false };
+function planFromItems(deps: PaddleDeps, event: PaddleEvent): PlanDefinition | null {
+    return planFromPriceId(event.data.items?.[0]?.price?.id, deps.config);
 }
 
-function planFromItems(deps: PaddleDeps, event: PaddleEvent): PlanDefinition | null {
-    const priceId = event.data.items?.[0]?.price?.id;
-    return planFromPriceId(priceId, deps.config);
+function intentToken(event: PaddleEvent): string | null {
+    return str(event.data.custom_data?.intent);
+}
+
+/**
+ * Resolve user for subscription/payment-failed events: stored Paddle
+ * binding first, then a peeked (not consumed) checkout intent.
+ * custom_data.user_id is never consulted.
+ */
+async function resolveBoundUser(
+    deps: PaddleDeps, event: PaddleEvent,
+): Promise<UserBilling | null> {
+    const d = event.data;
+    const byIds = await deps.findUserByPaddleIds({
+        subscriptionId: str(d.subscription_id) ??
+            (event.event_type.startsWith("subscription.") ? str(d.id) : null),
+        customerId: str(d.customer_id),
+    });
+    if (byIds) return byIds;
+    const token = intentToken(event);
+    if (token) {
+        const intent = await deps.store.getCheckoutIntent(
+            hashCheckoutIntentToken(token),
+        );
+        if (intent) return deps.getUserBilling(intent.userId);
+    }
+    return null;
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -159,61 +167,104 @@ async function handleTransactionCompleted(
 ): Promise<CoreResult> {
     const d = event.data;
     const transactionId = str(d.id);
+    const priceId = str(d.items?.[0]?.price?.id);
     const plan = planFromItems(deps, event);
     const total = amountMinor(d.details?.totals?.total);
     const currency = str(d.details?.totals?.currency_code) ?? str(d.currency_code);
+    const token = intentToken(event);
 
     if (!transactionId || !plan) {
-        // Wrong/unknown price ID: record, never grant.
-        await deps.store.claimAndApply(
-            eventRecord(deps, event, {
-                status: "rejected_unknown_price", amount: total, currency,
-                paddleTransactionId: transactionId,
-            }),
-            { kind: "recordOnly" },
-        );
+        await deps.store.recordEvent(eventRecord(deps, event, {
+            status: "rejected_unknown_price", amount: total, currency,
+            paddleTransactionId: transactionId,
+        }));
         return { status: 200, body: { received: true, granted: false, reason: "unknown_price" } };
     }
 
-    const { user, mismatch } = await resolveUser(deps, event);
-    if (!user) {
-        await deps.store.claimAndApply(
-            eventRecord(deps, event, {
-                status: mismatch ? "rejected_user_mismatch" : "rejected_unknown_user",
+    let userId: string | null = null;
+    let intentTokenHash: string | null = null;
+    let intentPriceId: string | null = null;
+
+    if (token) {
+        // Intent path: user/plan/price come from the stored intent only.
+        intentTokenHash = hashCheckoutIntentToken(token);
+        const intent = await deps.store.getCheckoutIntent(intentTokenHash);
+        if (!intent) {
+            await deps.store.recordEvent(eventRecord(deps, event, {
+                eventKey: `txn:${transactionId}`,
+                status: "rejected_intent_unknown", plan: plan.key,
+                amount: total, currency, paddleTransactionId: transactionId,
+            }));
+            return { status: 200, body: { received: true, granted: false, reason: "intent_unknown" } };
+        }
+        if (intent.plan !== plan.key || intent.priceId !== priceId) {
+            await deps.store.recordEvent(eventRecord(deps, event, {
+                eventKey: `txn:${transactionId}`,
+                status: "rejected_intent_mismatch", userId: intent.userId,
                 plan: plan.key, amount: total, currency,
                 paddleTransactionId: transactionId,
-            }),
-            { kind: "recordOnly" },
-        );
-        return { status: 200, body: { received: true, granted: false, reason: "unknown_user" } };
+            }));
+            return { status: 200, body: { received: true, granted: false, reason: "intent_mismatch" } };
+        }
+        // Customer association: a Paddle customer already bound to a
+        // different user can never grant into the intent owner's account.
+        const bound = await deps.findUserByPaddleIds({
+            subscriptionId: str(d.subscription_id),
+            customerId: str(d.customer_id),
+        });
+        if (bound && bound.id !== intent.userId) {
+            await deps.store.recordEvent(eventRecord(deps, event, {
+                eventKey: `txn:${transactionId}`,
+                status: "rejected_user_mismatch", userId: intent.userId,
+                plan: plan.key, amount: total, currency,
+                paddleTransactionId: transactionId,
+            }));
+            return { status: 200, body: { received: true, granted: false, reason: "user_mismatch" } };
+        }
+        userId = intent.userId;
+        intentPriceId = intent.priceId;
+    } else {
+        // Renewal / no-intent path: stored subscription/customer binding
+        // only. A first purchase without an intent never grants, and a
+        // tampered custom_data.user_id is ignored.
+        const bound = await deps.findUserByPaddleIds({
+            subscriptionId: str(d.subscription_id),
+            customerId: str(d.customer_id),
+        });
+        if (!bound || !str(d.subscription_id)) {
+            await deps.store.recordEvent(eventRecord(deps, event, {
+                eventKey: `txn:${transactionId}`,
+                status: "rejected_no_intent_or_binding", plan: plan.key,
+                amount: total, currency, paddleTransactionId: transactionId,
+            }));
+            return { status: 200, body: { received: true, granted: false, reason: "no_intent_or_binding" } };
+        }
+        userId = bound.id;
     }
 
-    const patch: UserPatch = {};
-    if (str(d.customer_id)) patch.paddleCustomerId = str(d.customer_id);
-    if (str(d.subscription_id)) {
-        patch.paddleSubscriptionId = str(d.subscription_id);
-        patch.paddleSubscriptionStatus = "active";
-        patch.paddleLastEventAt = new Date(event.occurred_at);
-    }
-
-    // Grant keyed by transaction id: first period and each renewal are
-    // distinct transactions, so credits land exactly once per paid period
-    // even if the same event is redelivered under a replay.
-    const result = await deps.store.claimAndApply(
-        eventRecord(deps, event, {
+    const result = await deps.store.grantTransaction({
+        event: eventRecord(deps, event, {
             eventKey: `txn:${transactionId}`,
-            status: "grant", userId: user.id, plan: plan.key,
+            status: "grant", userId, plan: plan.key,
             amount: total, currency, paddleTransactionId: transactionId,
         }),
-        {
-            kind: "grant", userId: user.id, credits: plan.credits, tier: plan.tier,
-            action: `Purchased ${plan.label} (Paddle)`,
-            userPatch: patch,
-        },
-    );
+        userId, plan: plan.key, credits: plan.credits,
+        amount: total, currency, transactionId,
+        subscriptionId: str(d.subscription_id),
+        customerId: str(d.customer_id),
+        intentTokenHash, intentPriceId,
+        occurredAt: event.occurred_at,
+        periodEndsAt: str(d.current_billing_period?.ends_at),
+        action: `Purchased ${plan.label} (Paddle)`,
+    });
     return {
         status: 200,
-        body: { received: true, granted: result.applied, duplicate: result.duplicate },
+        body: {
+            received: true, granted: result.applied,
+            duplicate: result.duplicate,
+            ...(result.intentRejection ? { reason: result.intentRejection } : {}),
+            pendingAdjustmentsApplied: result.pendingAdjustmentsApplied,
+        },
     };
 }
 
@@ -222,66 +273,49 @@ async function handleSubscriptionEvent(
 ): Promise<CoreResult> {
     const d = event.data;
     const plan = planFromItems(deps, event);
-    const { user, mismatch } = await resolveUser(deps, event);
-    if (!user) {
-        await deps.store.claimAndApply(
-            eventRecord(deps, event, {
-                status: mismatch ? "rejected_user_mismatch" : "recorded_unknown_user",
-                plan: plan?.key ?? null,
-            }),
-            { kind: "recordOnly" },
-        );
+    const user = await resolveBoundUser(deps, event);
+    const subscriptionId = str(d.id);
+    if (!user || !subscriptionId) {
+        await deps.store.recordEvent(eventRecord(deps, event, {
+            status: "recorded_unknown_user", plan: plan?.key ?? null,
+        }));
         return { status: 200, body: { received: true, applied: false } };
     }
 
-    const status = str(d.status) ?? "unknown";
+    const rawStatus = str(d.status) ?? "unknown";
     const periodEnds = str(d.current_billing_period?.ends_at);
     const scheduledCancel = d.scheduled_change?.action === "cancel"
         ? str(d.scheduled_change?.effective_at)
         : null;
 
-    // Tier decision. Credits are granted only by transaction.completed;
-    // subscription events sync tier/status. Cancellation keeps the tier
-    // until the period ends (status stays active with a scheduled change,
-    // or canceled with a future effective date); expiry downgrades.
-    let tier = user.tier as PlanKey | "free";
-    if (status === "active" || status === "trialing") {
-        if (plan) tier = plan.tier;
-    } else if (status === "canceled") {
+    let status: EntitlementStatus;
+    if (rawStatus === "active" || rawStatus === "trialing") {
+        status = scheduledCancel ? "canceled_pending" : "active";
+    } else if (rawStatus === "canceled") {
         const effective = scheduledCancel ?? str(d.canceled_at) ?? periodEnds;
         const stillEntitled = effective
             ? new Date(effective).getTime() > new Date(event.occurred_at).getTime()
             : false;
-        if (!stillEntitled && tier !== "lifetime") tier = "free";
-        else if (plan && tier !== "lifetime") tier = plan.tier;
-    } else if (status === "paused") {
-        if (tier !== "lifetime") tier = "free";
-    }
-    // past_due: keep tier during dunning/recovery; expiry arrives as canceled.
+        status = stillEntitled ? "canceled_pending" : "expired";
+    } else if (rawStatus === "paused") status = "paused";
+    else if (rawStatus === "past_due") status = "past_due";
+    else status = "active";
 
-    const patch: UserPatch = {
-        paddleSubscriptionId: str(d.id) ?? user.paddleSubscriptionId,
-        paddleSubscriptionStatus: status,
-        paddleLastEventAt: new Date(event.occurred_at),
-    };
-    if (str(d.customer_id)) patch.paddleCustomerId = str(d.customer_id);
-    if (periodEnds) patch.paddleCurrentPeriodEndsAt = new Date(periodEnds);
-
-    const result = await deps.store.claimAndApply(
-        eventRecord(deps, event, {
-            status: `subscription_${status}`, userId: user.id, plan: plan?.key ?? null,
+    const result = await deps.store.syncSubscription({
+        event: eventRecord(deps, event, {
+            status: `subscription_${rawStatus}`, userId: user.id,
+            plan: plan?.key ?? null,
         }),
-        {
-            kind: "setTier", userId: user.id, tier,
-            userPatch: patch,
-            onlyIfLastEventBefore: event.occurred_at,
-        },
-    );
+        userId: user.id, plan: plan?.key ?? null, subscriptionId,
+        customerId: str(d.customer_id), status,
+        periodEndsAt: scheduledCancel ?? periodEnds,
+        occurredAt: event.occurred_at,
+    });
     return {
         status: 200,
         body: {
             received: true, applied: result.applied,
-            duplicate: result.duplicate, stale: result.stale ?? false,
+            duplicate: result.duplicate, stale: result.stale,
         },
     };
 }
@@ -290,67 +324,56 @@ async function handleAdjustment(
     deps: PaddleDeps, event: PaddleEvent,
 ): Promise<CoreResult> {
     const d = event.data;
-    const action = str(d.action); // refund | chargeback | credit | chargeback_warning...
+    const action = str(d.action);
     const status = str(d.status);
+    const adjustmentId = str(d.id);
     const transactionId = str(d.transaction_id);
     const total = amountMinor(d.totals?.total);
     const currency = str(d.totals?.currency_code) ?? str(d.currency_code);
 
-    if ((action !== "refund" && action !== "chargeback") || status !== "approved" || !transactionId) {
-        await deps.store.claimAndApply(
-            eventRecord(deps, event, {
-                status: `adjustment_${action ?? "unknown"}_${status ?? "unknown"}`,
-                amount: total, currency, paddleTransactionId: transactionId,
-            }),
-            { kind: "recordOnly" },
-        );
+    // Verified Paddle semantics: reversals are NEW adjustments with
+    // action chargeback_reverse on the same transaction; the original
+    // chargeback adjustment's status becomes "reversed" (adjustment.updated).
+    const isReversal =
+        (action === "chargeback_reverse" && status === "approved") ||
+        (action === "chargeback" && status === "reversed");
+    const isRevoke =
+        (action === "refund" || action === "chargeback") && status === "approved";
+
+    if ((!isRevoke && !isReversal) || !transactionId || !adjustmentId) {
+        await deps.store.recordEvent(eventRecord(deps, event, {
+            status: `adjustment_${action ?? "unknown"}_${status ?? "unknown"}`,
+            amount: total, currency, paddleTransactionId: transactionId,
+        }));
         return { status: 200, body: { received: true, applied: false } };
     }
 
-    const grant = await deps.findGrantByTransaction(transactionId);
-    if (!grant || !isPlanKey(grant.plan)) {
-        await deps.store.claimAndApply(
-            eventRecord(deps, event, {
-                status: "rejected_no_original_grant",
-                amount: total, currency, paddleTransactionId: transactionId,
-            }),
-            { kind: "recordOnly" },
-        );
-        return { status: 200, body: { received: true, applied: false, reason: "no_grant" } };
-    }
-
-    // Purchase-specific, proportional, cumulative-capped deduction.
-    const grantAmount = grant.amount && grant.amount > 0 ? grant.amount : null;
-    const refundedNow = action === "chargeback"
-        ? (grantAmount ?? total ?? 0)
-        : (total ?? 0);
-    const cumulative = Math.min(
-        grantAmount ?? refundedNow,
-        grant.amountAlreadyRefunded + refundedNow,
-    );
-    const targetDeducted = grantAmount
-        ? Math.round((grant.creditsGranted * cumulative) / grantAmount)
-        : grant.creditsGranted;
-    const alreadyDeducted = grantAmount
-        ? Math.round((grant.creditsGranted * Math.min(grant.amountAlreadyRefunded, grantAmount)) / grantAmount)
-        : 0;
-    const creditsToDeduct = Math.max(0, Math.min(grant.creditsGranted, targetDeducted - alreadyDeducted));
-    const fullRefund = grantAmount !== null && cumulative >= grantAmount;
-
-    const result = await deps.store.claimAndApply(
-        eventRecord(deps, event, {
-            status: action, userId: grant.userId, plan: grant.plan,
-            amount: refundedNow, currency, paddleTransactionId: transactionId,
+    const effectiveAction = isReversal
+        ? "chargeback_reverse" as const
+        : action as "refund" | "chargeback";
+    const result = await deps.store.applyAdjustment({
+        event: eventRecord(deps, event, {
+            // adjustment.updated(reversed) and chargeback_reverse(created)
+            // describe the same reversal: key both to the adjustment id
+            // for reversals so restore happens once. Revokes key by
+            // event_id (created+updated approved dedupe via money cap).
+            eventKey: isReversal
+                ? `adj-reversal:${transactionId}:${adjustmentId}`
+                : event.event_id,
+            status: effectiveAction,
+            amount: total, currency, paddleTransactionId: transactionId,
         }),
-        {
-            kind: "revoke", userId: grant.userId, creditsToDeduct,
-            downgradeTier: fullRefund,
-            action: `${action === "chargeback" ? "Chargeback" : "Refund"}: ${PLANS[grant.plan].label} (Paddle)`,
-        },
-    );
+        adjustmentId, action: effectiveAction, transactionId,
+        amount: total, currency, occurredAt: event.occurred_at,
+    });
     return {
         status: 200,
-        body: { received: true, applied: result.applied, duplicate: result.duplicate, creditsToDeduct },
+        body: {
+            received: true, applied: result.applied,
+            duplicate: result.duplicate, pending: result.pending,
+            manualReview: result.manualReview,
+            creditsDelta: result.creditsDelta,
+        },
     };
 }
 
@@ -368,11 +391,8 @@ export async function processPaddleWebhook(
     }
     const now = deps.now ? deps.now() : Date.now();
     if (!verifyPaddleSignature(rawBody, signatureHeader, deps.config.webhookSecret, now)) {
-        // Non-2xx: Paddle retries, so a rotated secret recovers; forged
-        // requests simply never verify.
         return { status: 401, body: { error: "invalid signature" } };
     }
-
     let event: PaddleEvent;
     try {
         event = JSON.parse(rawBody) as PaddleEvent;
@@ -387,17 +407,14 @@ export async function processPaddleWebhook(
         case "transaction.completed":
             return handleTransactionCompleted(deps, event);
         case "transaction.payment_failed": {
-            const { user } = await resolveUser(deps, event);
-            await deps.store.claimAndApply(
-                eventRecord(deps, event, {
-                    status: "payment_failed", userId: user?.id ?? null,
-                    plan: planFromItems(deps, event)?.key ?? null,
-                    amount: amountMinor(event.data.details?.totals?.total),
-                    currency: str(event.data.details?.totals?.currency_code),
-                    paddleTransactionId: str(event.data.id),
-                }),
-                { kind: "recordOnly" },
-            );
+            const user = await resolveBoundUser(deps, event);
+            await deps.store.recordEvent(eventRecord(deps, event, {
+                status: "payment_failed", userId: user?.id ?? null,
+                plan: planFromItems(deps, event)?.key ?? null,
+                amount: amountMinor(event.data.details?.totals?.total),
+                currency: str(event.data.details?.totals?.currency_code),
+                paddleTransactionId: str(event.data.id),
+            }));
             return { status: 200, body: { received: true, granted: false } };
         }
         case "subscription.created":
@@ -413,10 +430,7 @@ export async function processPaddleWebhook(
         case "adjustment.updated":
             return handleAdjustment(deps, event);
         default:
-            await deps.store.claimAndApply(
-                eventRecord(deps, event, { status: "recorded" }),
-                { kind: "recordOnly" },
-            );
+            await deps.store.recordEvent(eventRecord(deps, event, { status: "recorded" }));
             return { status: 200, body: { received: true, applied: false } };
     }
 }
@@ -429,28 +443,43 @@ export interface CheckoutPayload {
     priceId: string;
     plan: PlanKey;
     customer: { email: string; id?: string };
-    customData: { user_id: string; plan: PlanKey };
+    /** Opaque single-use intent only — no user_id/plan ownership claim. */
+    customData: { intent: string };
 }
 
-/** Server-authoritative checkout payload. Client sends plan key only. */
-export function buildCheckoutPayload(
-    config: PaddleConfig,
+/**
+ * Create a server-side checkout intent and return the Paddle.js payload.
+ * The intent binds authenticated user + server plan + expected Price ID;
+ * only its opaque token travels through the browser.
+ */
+export async function buildCheckoutPayload(
+    deps: { store: PaymentStore; config: PaddleConfig; now?: () => number },
     user: { id: string; email: string; paddleCustomerId?: string | null },
     planKey: unknown,
-): CheckoutPayload | null {
+): Promise<CheckoutPayload | null> {
     if (!isPlanKey(planKey)) return null;
+    const token = newCheckoutIntentToken();
+    const now = deps.now ? deps.now() : Date.now();
+    await deps.store.createCheckoutIntent({
+        tokenHash: hashCheckoutIntentToken(token),
+        userId: user.id, plan: planKey,
+        priceId: deps.config.priceIds[planKey],
+        expiresAt: new Date(now + CHECKOUT_INTENT_TTL_MS),
+    });
     return {
-        environment: config.environment === "sandbox" ? "sandbox" : "production",
-        clientToken: config.clientToken,
-        priceId: config.priceIds[planKey],
+        environment: deps.config.environment === "sandbox" ? "sandbox" : "production",
+        clientToken: deps.config.clientToken,
+        priceId: deps.config.priceIds[planKey],
         plan: planKey,
         customer: {
             email: user.email,
             ...(user.paddleCustomerId ? { id: user.paddleCustomerId } : {}),
         },
-        customData: { user_id: user.id, plan: planKey },
+        customData: { intent: token },
     };
 }
+
+export { PLANS };
 
 /** Create a customer portal session via the Paddle API (server-side). */
 export async function createPortalSession(

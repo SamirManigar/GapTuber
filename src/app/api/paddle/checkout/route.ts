@@ -3,7 +3,7 @@ import { auth } from "@/auth";
 import { withPaymentRateLimit } from "@/lib/security";
 import { getPaddleConfig, isPlanKey, missingPaddleEnvNames } from "@/lib/payments/plans";
 import { buildCheckoutPayload } from "@/lib/payments/paddle";
-import { getUserBilling } from "@/lib/payments/store";
+import { drizzlePaymentStore, getUserBilling } from "@/lib/payments/store";
 
 // Returns the server-authoritative Paddle.js checkout payload.
 // Client sends a plan key only; price ID and custom data are server-set.
@@ -28,11 +28,12 @@ export async function POST(req: NextRequest) {
             return new NextResponse("Payment gateway not configured", { status: 500 });
         }
         const billing = await getUserBilling(session.user.id);
-        const payload = buildCheckoutPayload(config, {
+        const payload = await buildCheckoutPayload(
+            { store: drizzlePaymentStore, config }, {
             id: session.user.id,
             email: session.user.email,
-            paddleCustomerId: billing?.paddleCustomerId ?? null,
-        }, body.plan);
+                paddleCustomerId: billing?.paddleCustomerId ?? null,
+            }, body.plan);
         if (!payload) return new NextResponse("Invalid plan selected", { status: 400 });
         return NextResponse.json(payload);
     } catch (err) {
