@@ -44,51 +44,42 @@ try {
     errors.push("NEXT_PUBLIC_APP_URL is not a valid URL");
 }
 
-const razorpayVars = [
-    "NEXT_PUBLIC_RAZORPAY_KEY_ID",
-    "RAZORPAY_KEY_SECRET",
-    "RAZORPAY_WEBHOOK_SECRET",
+// Paddle is the sole payment provider. Partial configuration is an error:
+// checkout/webhooks fail closed, so half-configured means broken fulfilment.
+const paddleVars = [
+    "NEXT_PUBLIC_PADDLE_CLIENT_TOKEN",
+    "PADDLE_API_KEY",
+    "PADDLE_WEBHOOK_SECRET",
+    "PADDLE_PRICE_LITE",
+    "PADDLE_PRICE_PRO",
+    "PADDLE_PRICE_LIFETIME",
 ];
-const lemonVars = [
-    "LEMONSQUEEZY_API_KEY",
-    "LEMONSQUEEZY_STORE_ID",
-    "LEMONSQUEEZY_WEBHOOK_SECRET",
-    "LEMONSQUEEZY_LITE_VARIANT_ID",
-    "LEMONSQUEEZY_PRO_VARIANT_ID",
-    "LEMONSQUEEZY_LIFETIME_VARIANT_ID",
-    "LEMONSQUEEZY_TEST_MODE",
-];
-const present = (names) => names.filter((n) => process.env[n]?.trim());
-const razorpayPresent = present(razorpayVars);
-const lemonPresent = present(lemonVars);
-const razorpayReady = razorpayPresent.length === razorpayVars.length;
-const lemonReady = lemonPresent.length === lemonVars.length;
-// Partial configuration is an error: checkout/webhooks fail closed, so a
-// half-configured provider means broken fulfilment, not a safe fallback.
-if (razorpayPresent.length > 0 && !razorpayReady) {
-    errors.push(`Razorpay partially configured; missing: ${razorpayVars.filter((n) => !process.env[n]?.trim()).join(", ")}`);
+const paddleMissing = paddleVars.filter((n) => !process.env[n]?.trim());
+if (paddleMissing.length) {
+    errors.push(`Paddle not fully configured; missing: ${paddleMissing.join(", ")}`);
 }
-if (lemonPresent.length > 0 && !lemonReady) {
-    errors.push(`Lemon Squeezy partially configured; missing: ${lemonVars.filter((n) => !process.env[n]?.trim()).join(", ")}`);
-}
-if (!razorpayReady && !lemonReady) {
-    errors.push("No complete payment provider configuration was found");
-}
-// Report mode from safe indicators only — never print credential values.
-const rzpKeyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() ?? "";
-if (rzpKeyId.startsWith("rzp_test_")) {
-    warnings.push("Razorpay is in TEST mode (rzp_test_ key): real payments will not be accepted");
-} else if (rzpKeyId.startsWith("rzp_live_")) {
-    console.log("Razorpay mode: live (rzp_live_ key present)");
-} else if (rzpKeyId) {
-    errors.push("NEXT_PUBLIC_RAZORPAY_KEY_ID has an unrecognised prefix (expected rzp_test_ or rzp_live_)");
-}
-if (process.env.LEMONSQUEEZY_TEST_MODE?.trim() === "true") {
-    warnings.push("Lemon Squeezy is in TEST mode (LEMONSQUEEZY_TEST_MODE=true)");
-} else if (process.env.LEMONSQUEEZY_TEST_MODE?.trim() === "false") {
-    console.log("Lemon Squeezy mode: live (LEMONSQUEEZY_TEST_MODE=false)");
-} else if (process.env.LEMONSQUEEZY_TEST_MODE?.trim()) {
-    errors.push("LEMONSQUEEZY_TEST_MODE must be exactly true or false");
+const paddleEnv = (process.env.PADDLE_ENV?.trim() || "sandbox").toLowerCase();
+if (paddleEnv !== "sandbox" && paddleEnv !== "live") {
+    errors.push("PADDLE_ENV must be sandbox or live");
+} else {
+    const sandbox = paddleEnv === "sandbox";
+    const token = process.env.NEXT_PUBLIC_PADDLE_CLIENT_TOKEN?.trim() ?? "";
+    const apiKey = process.env.PADDLE_API_KEY?.trim() ?? "";
+    if (token && !token.startsWith(sandbox ? "test_" : "live_")) {
+        errors.push(`NEXT_PUBLIC_PADDLE_CLIENT_TOKEN prefix does not match PADDLE_ENV=${paddleEnv}`);
+    }
+    if (apiKey && !apiKey.startsWith(sandbox ? "pdl_sdbx_" : "pdl_live_")) {
+        errors.push(`PADDLE_API_KEY prefix does not match PADDLE_ENV=${paddleEnv}`);
+    }
+    for (const name of ["PADDLE_PRICE_LITE", "PADDLE_PRICE_PRO", "PADDLE_PRICE_LIFETIME"]) {
+        const v = process.env[name]?.trim() ?? "";
+        if (v && !v.startsWith("pri_")) errors.push(`${name} must be a Paddle price ID (pri_...)`);
+    }
+    if (sandbox) {
+        warnings.push("Paddle is in SANDBOX mode (PADDLE_ENV=sandbox): real payments will not be accepted");
+    } else {
+        console.log("Paddle mode: live (explicit PADDLE_ENV=live)");
+    }
 }
 if (!process.env.NEXT_PUBLIC_SENTRY_DSN) {
     warnings.push("NEXT_PUBLIC_SENTRY_DSN is missing; production errors will have limited visibility");
@@ -105,13 +96,19 @@ if (!errors.length) {
                 EXISTS (
                     SELECT 1 FROM information_schema.columns
                     WHERE table_schema = 'public'
+                      AND table_name = 'users'
+                      AND column_name = 'paddle_customer_id'
+                ) AS has_paddle_columns,
+                EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public'
                       AND table_name = 'idea_vault'
                       AND column_name = 'outcome_multipliers'
                 ) AS has_outcomes
         `);
         const state = schemaCheck[0];
-        if (!state?.has_baselines || !state?.has_snapshots || !state?.has_outcomes || !state?.has_payment_events) {
-            errors.push("Database migrations have not been fully applied (outcome-learning and/or payment_events missing)");
+        if (!state?.has_baselines || !state?.has_snapshots || !state?.has_outcomes || !state?.has_payment_events || !state?.has_paddle_columns) {
+            errors.push("Database migrations have not been fully applied (outcome-learning and/or payment_events/Paddle columns missing)");
         }
     } catch (error) {
         errors.push(`Database readiness check failed: ${error instanceof Error ? error.message : "unknown error"}`);

@@ -7,12 +7,19 @@ export const users = pgTable("users", {
     image: text("image"),
     credits: integer("credits").default(20).notNull(),
     tier: text("tier").default("free").notNull(),
+    // Historical provider identifiers, retained for audit/customer
+    // transition only. Paddle is the sole active payment provider.
     lsCustomerId: text("ls_customer_id"),
     lsSubscriptionId: text("ls_subscription_id"),
     lsOrderId: text("ls_order_id"),
     razorpayCustomerId: text("razorpay_customer_id"),
     razorpaySubscriptionId: text("razorpay_subscription_id"),
     razorpayOrderId: text("razorpay_order_id"),
+    paddleCustomerId: text("paddle_customer_id"),
+    paddleSubscriptionId: text("paddle_subscription_id"),
+    paddleSubscriptionStatus: text("paddle_subscription_status"),
+    paddleCurrentPeriodEndsAt: timestamp("paddle_current_period_ends_at", { withTimezone: true }),
+    paddleLastEventAt: timestamp("paddle_last_event_at", { withTimezone: true }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -410,11 +417,14 @@ export const paymentEvents = pgTable("payment_events", {
     currency: text("currency"),
     status: text("status").notNull(),
     testMode: boolean("test_mode").notNull().default(false),
+    paddleTransactionId: text("paddle_transaction_id"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
     uniqueIndex("payment_events_provider_key_unique").on(table.provider, table.eventKey),
     index("payment_events_user_idx").on(table.userId),
     index("payment_events_created_idx").on(table.createdAt),
+    index("payment_events_paddle_txn_idx").on(table.paddleTransactionId),
 ]);
 
 export type PaymentEvent = typeof paymentEvents.$inferSelect;

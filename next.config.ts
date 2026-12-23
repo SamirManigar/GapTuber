@@ -27,15 +27,15 @@ const nextConfig: NextConfig = {
     const isProd = process.env.NODE_ENV === "production";
     const csp = [
       "default-src 'self'",
-      // Razorpay checkout.js + Lemon Squeezy scripts allowed
-      "script-src 'self' 'unsafe-inline' https://www.youtube.com https://checkout.razorpay.com https://app.lemonsqueezy.com",
+      // Paddle.js checkout script allowed
+      "script-src 'self' 'unsafe-inline' https://www.youtube.com https://cdn.paddle.com",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com",
-      "img-src 'self' data: blob: https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.ggpht.com https://aurionstack.dev https://api.razorpay.com",
+      "img-src 'self' data: blob: https://lh3.googleusercontent.com https://i.ytimg.com https://yt3.ggpht.com https://aurionstack.dev",
       // Allow API calls to payment gateways + existing services
-      "connect-src 'self' https://*.sentry.io https://*.upstash.io https://*.ingest.sentry.io wss://*.neon.tech https://*.neon.tech https://api.groq.com https://api.razorpay.com https://checkout.razorpay.com https://api.lemonsqueezy.com",
-      // Allow Razorpay modal iframe + YouTube
-      "frame-src https://www.youtube.com https://api.razorpay.com https://checkout.razorpay.com https://app.lemonsqueezy.com",
+      "connect-src 'self' https://*.sentry.io https://*.upstash.io https://*.ingest.sentry.io wss://*.neon.tech https://*.neon.tech https://api.groq.com https://api.paddle.com https://sandbox-api.paddle.com https://checkout.paddle.com https://sandbox-checkout.paddle.com",
+      // Allow Paddle checkout iframe + YouTube
+      "frame-src https://www.youtube.com https://checkout.paddle.com https://sandbox-checkout.paddle.com",
       "media-src 'self'",
       "object-src 'none'",
       "base-uri 'self'",

@@ -53,16 +53,3 @@ export async function withPaymentRateLimit(userId: string): Promise<boolean> {
     return count <= MAX_REQUESTS; // Returns true if ALLOWED, false if BLOCKED
 }
 
-// ─── Razorpay Order Idempotency ────────────────────────────────────────────────
-// Prevents double-orders from double-clicks. Stores the last created orderId
-// per user for 60 seconds. If same user requests within that window, 
-// return the cached order instead of creating a new one.
-const ORDER_CACHE_TTL = 60; // seconds
-
-export async function getCachedOrder(userId: string, plan: string): Promise<string | null> {
-    return redis.get<string>(`order:cache:${userId}:${plan}`);
-}
-
-export async function cacheOrder(userId: string, plan: string, orderId: string): Promise<void> {
-    await redis.set(`order:cache:${userId}:${plan}`, orderId, { ex: ORDER_CACHE_TTL });
-}

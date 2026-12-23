@@ -1,78 +1,119 @@
-# GapTuber Payments Runbook
+# GapTuber Payments Runbook — Paddle only
 
-Region-split checkout: India (timezone/locale) → Razorpay (INR ₹299/₹799/₹4,999);
-elsewhere → Lemon Squeezy (USD $5/$15/$99). Plans are server-defined in
-`src/lib/payments/plans.ts` (lite 100 credits, pro 500, lifetime 5000).
-Entitlement is granted only by signature-verified server flows through the
-central entitlement service (`src/lib/payments/`), claimed idempotently in
-the `payment_events` table. A checkout redirect never grants anything.
+Paddle Billing is the sole payment provider for all customers and regions.
+Razorpay and Lemon Squeezy were removed from the active application on
+`feat/paddle-only-billing` (historical columns/records retained, see
+"Legacy customer transition"). This branch is **not deployed**; production
+still runs the previous code until the owner approves merge + deploy.
 
-**Neither provider is production-ready until test-mode verification below
-passes end-to-end. Do not claim live readiness without that evidence.**
+## Architecture
+
+- `POST /api/paddle/checkout` (auth, rate-limited): client sends a plan key
+  only. Server returns the authoritative Paddle Price ID, client token,
+  environment, customer email/id and `customData {user_id, plan}`.
+- PricingModal opens Paddle.js overlay checkout (`@paddle/paddle-js`) for
+  every region. Checkout completion grants nothing; the webhook confirms.
+- `POST /api/paddle/webhook`: exact raw body, `Paddle-Signature`
+  HMAC-SHA256 over `ts:rawBody`, 5-second timestamp tolerance (official SDK
+  default), timing-safe compare, multiple `h1` values supported.
+  - Idempotency: `payment_events` unique `(provider, event_key)` claimed in
+    the same transaction as the entitlement mutation. Grants key on
+    `txn:<transaction_id>` (exactly once per paid billing period);
+    other events key on Paddle `event_id`.
+  - Ordering: subscription state applies only when `occurred_at` is newer
+    than `users.paddle_last_event_at` (guarded in the UPDATE itself).
+  - `transaction.completed` grants credits/tier after validating the item
+    Price ID against server config and the user/customer association.
+  - `transaction.payment_failed` records only. `subscription.*` syncs
+    tier/status (cancel keeps tier until period end, then expiry
+    downgrades; past_due keeps tier during recovery; paused downgrades).
+  - `adjustment.*` refunds/chargebacks revoke only the original
+    transaction's credits, proportionally and cumulative-capped; full
+    refund/chargeback downgrades tier.
+- `POST /api/paddle/portal` (auth): mints a fresh customer portal session
+  server-side from the stored `paddle_customer_id`. IDs never come from
+  client input.
+- Core logic: `src/lib/payments/{plans,paddle,entitlements,store}.ts`,
+  dependency-injected and unit-tested with mocks (no network).
 
 ## Environment variables
 
-### Razorpay (all three required, same mode/account)
-| Variable | Purpose |
-|---|---|
-| `NEXT_PUBLIC_RAZORPAY_KEY_ID` | Publishable key id. Prefix decides mode: `rzp_test_…` = test, `rzp_live_…` = live. |
-| `RAZORPAY_KEY_SECRET` | Server secret for order creation + payment signature verification. |
-| `RAZORPAY_WEBHOOK_SECRET` | Webhook signing secret from the dashboard webhook. |
+| Variable | Sandbox | Live |
+| --- | --- | --- |
+| `PADDLE_ENV` | `sandbox` (default) | `live` (explicit only) |
+| `NEXT_PUBLIC_PADDLE_CLIENT_TOKEN` | `test_...` | `live_...` |
+| `PADDLE_API_KEY` | `pdl_sdbx_...` | `pdl_live_...` |
+| `PADDLE_WEBHOOK_SECRET` | destination secret key | destination secret key |
+| `PADDLE_PRICE_LITE` | `pri_...` (Sandbox) | `pri_...` (Live) |
+| `PADDLE_PRICE_PRO` | `pri_...` (Sandbox) | `pri_...` (Live) |
+| `PADDLE_PRICE_LIFETIME` | `pri_...` (Sandbox) | `pri_...` (Live) |
 
-Missing/invalid values → order, verify and webhook endpoints fail closed (500).
+Fail-closed: missing values, wrong prefixes for the environment, or
+non-`pri_` price IDs make checkout/webhook/portal return 500.
+`scripts/check-production.mjs` enforces the same rules. Never mix Sandbox
+and Live values; price IDs and tokens are environment-scoped.
 
-### Lemon Squeezy (all required)
-| Variable | Purpose |
-|---|---|
-| `LEMONSQUEEZY_API_KEY` | API key (test-mode key for test verification). |
-| `LEMONSQUEEZY_STORE_ID` | Store id; webhook events from any other store are rejected. |
-| `LEMONSQUEEZY_WEBHOOK_SECRET` | Signing secret; must match the dashboard webhook exactly. |
-| `LEMONSQUEEZY_LITE_VARIANT_ID` / `_PRO_` / `_LIFETIME_` | Variant id per plan; plan is derived from variant, never from client input. |
-| `LEMONSQUEEZY_TEST_MODE` | `true` = test checkouts, live webhook events rejected. `false` = live. Set explicitly in every environment. |
+## Proposed Paddle catalog (NOT created — owner approval required)
 
-Missing values → checkout and webhook fail closed (500). Run
-`npm run production:check` with the deployment env loaded: it reports
-partial configuration as an error and prints each provider's mode from safe
-indicators only (never secret values).
+Sandbox catalog is currently empty. Create in Sandbox first, verify, then
+mirror in Live at go-live. Tax category: SaaS (standard digital services —
+confirm exact category in dashboard at creation).
 
-## Dashboard setup (manual, owner)
+| Product | Price | Cadence | Credits |
+| --- | --- | --- | --- |
+| Creator Lite | $5.00 USD | monthly recurring | 100/mo |
+| Creator Pro | $15.00 USD | monthly recurring | 500/mo |
+| Pro Credit Pack (Lifetime) | $99.00 USD | one-time | 5,000 |
 
-### Razorpay
-1. Test mode first: Dashboard → Settings → API Keys → generate **test** keys.
-2. Webhooks → Add: URL `https://www.gaptuber.app/api/razorpay/webhook`,
-   secret = value you put in `RAZORPAY_WEBHOOK_SECRET`, events:
-   `order.paid`, `payment.captured`, `payment.failed`, `refund.created`,
-   `refund.processed` (and subscription events if subscriptions are enabled).
-3. Set the three env vars in Vercel (Preview/Development for test keys;
-   Production only when switching to live keys), redeploy.
-4. Live switch: complete KYC/activation, generate live keys, create a
-   **separate live webhook** with its own secret, replace all three vars
-   together. Never mix test/live values.
+Optional INR price overrides to preserve previous India pricing:
+₹299/mo, ₹799/mo, ₹4,999 one-time. Paddle localized pricing can also
+convert automatically; decide overrides vs automatic conversion before
+creation. After creation, put the three `pri_...` IDs in env.
 
-### Lemon Squeezy
-1. Enable test mode in the dashboard; create products/variants for
-   Lite/Pro (subscriptions) and Lifetime (one-time) in test mode; note IDs.
-2. Settings → Webhooks → Add: URL
-   `https://www.gaptuber.app/api/lemonsqueezy/webhook`, signing secret =
-   `LEMONSQUEEZY_WEBHOOK_SECRET`, events: `order_created`, `order_refunded`,
-   `subscription_created`, `subscription_updated`, `subscription_cancelled`,
-   `subscription_expired`, `subscription_payment_refunded`.
-   Create the webhook **in the same mode** (test/live) as the checkouts.
-3. Set all seven env vars (`LEMONSQUEEZY_TEST_MODE=true` for verification),
-   redeploy. Known production gap at remediation time: webhook secret was
-   missing in production — this must be set before any LS fulfilment works.
-4. Live switch: activate store, recreate products/variants + webhook in
-   live mode, replace all values, set `LEMONSQUEEZY_TEST_MODE=false`.
+Creation plan (after approval): create 3 products + 3 prices via Sandbox
+MCP/dashboard, create client-side token, create notification destination
+for `https://www.gaptuber.app/api/paddle/webhook` subscribed to
+`transaction.completed`, `transaction.payment_failed`,
+`subscription.created/activated/updated/canceled/paused/resumed/past_due/
+trialing`, `adjustment.created/updated`; copy destination secret to
+`PADDLE_WEBHOOK_SECRET`. Test with Sandbox checkout + webhook simulator
+before any Live step.
 
 ## Database
-Apply migrations before enabling checkout: `npm run db:migrate`
-(adds `payment_events`; audit + idempotency). Never run against production
-without separate approval and a backup/branch test first.
 
-## Test-mode verification checklist (both providers, test credentials only)
-- [ ] Razorpay test checkout (success card `4111 1111 1111 1111`) grants exact plan credits/tier once; `payment_events` row recorded with `test_mode=true`.
-- [ ] Razorpay failed payment grants nothing; refund (dashboard) revokes tier + credits.
-- [ ] Replaying verify/webhook (dashboard resend) grants no duplicate credits.
-- [ ] Lemon Squeezy test checkout: subscription grants once; cancel keeps tier until period end; expiry downgrades; refund revokes.
-- [ ] Webhook deliveries show 200 in both dashboards; invalid-signature probes return 400/401.
-- [ ] `npm run production:check` passes and reports the intended mode per provider.
+Migration `drizzle/0004_mature_exodus.sql` (additive only, no drops):
+`users.paddle_customer_id`, `paddle_subscription_id`,
+`paddle_subscription_status`, `paddle_current_period_ends_at`,
+`paddle_last_event_at`; `payment_events.paddle_transaction_id`,
+`occurred_at` + index. Apply migrations 0003+0004 before deploying this
+code, or grants fail safely (webhook 500 → Paddle retries).
+
+## Legacy customer transition (Razorpay / Lemon Squeezy)
+
+Historical data is preserved: `users.ls_*`, `users.razorpay_*` columns,
+`credit_history` and `payment_events` rows are untouched, and existing
+tiers/credits carry over as-is. Risks requiring owner decisions before
+deploy:
+
+- Any live legacy subscriptions keep billing at the old providers until
+  cancelled there; this code no longer receives their renewal/cancel
+  webhooks, so tier/credits will not sync from them.
+- Before deploy: inventory users with `ls_subscription_id` /
+  `razorpay_subscription_id` and non-free tiers (production DB read by
+  owner), cancel or migrate those subscriptions, and decide whether
+  affected customers re-subscribe via Paddle or keep grandfathered tier.
+- Lemon Squeezy fulfilment was already broken in production (missing
+  webhook secret), so LS-paid-but-uncredited customers may exist; check
+  the LS dashboard against `credit_history` before launch.
+- Keep old provider accounts open until refunds/chargebacks windows pass;
+  handle those manually in the old dashboards.
+
+## Test-mode verification checklist
+
+1. Sandbox catalog + env set, migrations applied to a test database.
+2. Sandbox checkout for each plan → webhook grants credits/tier once.
+3. Replay the same webhook → duplicate, no double grant.
+4. Renewal simulation → second grant; cancellation → tier until period
+   end; expiry → free; refund → proportional revoke; portal opens.
+5. Only then consider Live catalog, `PADDLE_ENV=live`, merge and deploy —
+   each on separate owner approval.
