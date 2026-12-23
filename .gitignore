@@ -49,3 +49,8 @@ ts-errors.txt
 # one-time utility scripts — keep out of repo
 crop.js
 fix_logo.js
+
+# Chrome extension (sibling directory)
+extension/dist/
+extension/node_modules/
+extension/*.zip

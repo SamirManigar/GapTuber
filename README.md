@@ -66,3 +66,35 @@ This is conservative online calibration, not autonomous foundation-model trainin
 ## Accuracy limitations
 
 YouTube public APIs do not expose competitor CTR, retention, or exact keyword search volume. Market scores therefore describe the collected sample, not the whole market. The UI and API provenance should be used to distinguish observed data, deterministic calculations, and AI-generated interpretation.
+
+## Chrome Extension
+
+The GapTuber Chrome extension lives in `extension/` and is a Manifest V3 side panel that communicates with the GapTuber backend through authenticated API calls. It does not scrape the YouTube DOM and does not inject UI into YouTube pages.
+
+### Extension development
+
+```bash
+cd extension
+npm ci
+npm run check
+```
+
+The `check` command type-checks, builds, and validates the release bundle. It rejects legacy hosts, localhost endpoints, remote scripts/stylesheets, missing assets, and version drift.
+
+Load `extension/dist/` as an unpacked extension in Chrome for smoke testing.
+
+### Extension structure
+
+- `manifest.json` — Manifest V3 configuration, no YouTube host permissions
+- `vite.config.ts` — Vite build for sidebar and background service worker
+- `src/background/background.ts` — Service worker: trend alerts, active-tab capture via toolbar action
+- `src/sidebar/sidebar.ts` — Side panel UI: pairing, channel analysis, gap scan, SEO, tags
+- `scripts/validate-build.mjs` — Pre-release build validation
+
+### Pairing
+
+The extension authenticates via a one-time pairing flow with the GapTuber website. Generate a pairing code at `https://www.gaptuber.app/auth/extension-pair`, then enter it in the extension Settings. Extension credentials are short-lived and stored in `chrome.storage.session` — never as session cookies.
+
+## Compliance Documentation
+
+The `docs/` directory contains the compliance audit, scoring policy review, extension redesign plan, retention and deletion design, and migration test plan produced during the P0 compliance remediation.
