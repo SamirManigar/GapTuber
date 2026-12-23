@@ -3,8 +3,9 @@
 import { useState, useEffect, useCallback, Suspense } from "react";
 import { signIn, signOut, useSession } from "next-auth/react";
 import { useSearchParams } from "next/navigation";
+import Link from "next/link";
 import { toast } from "sonner";
-import { Youtube, RefreshCw, CheckCircle, AlertCircle, Eye, ThumbsUp, MessageSquare, BarChart2, Zap, X, Trash2, TriangleAlert } from "lucide-react";
+import { Youtube, RefreshCw, CheckCircle, AlertCircle, Eye, ThumbsUp, MessageSquare, BarChart2, Zap, X, Trash2, TriangleAlert, Copy, AlertTriangle } from "lucide-react";
 
 interface ChannelData {
     id: string;
@@ -57,6 +58,7 @@ function YouTubeSettingsContent() {
     const [showDeleteZone, setShowDeleteZone] = useState(false);
     const [deleteConfirmEmail, setDeleteConfirmEmail] = useState("");
     const [isDeleting, setIsDeleting] = useState(false);
+    const [isRevoking, setIsRevoking] = useState(false);
 
     // Handle cross-account link success message
     useEffect(() => {
@@ -94,6 +96,26 @@ function YouTubeSettingsContent() {
             setLoading(false);
         }
     }, []);
+
+    const revokeExtension = async () => {
+        setIsRevoking(true);
+        try {
+            const res = await fetch("/api/auth/extension-pair/revoke", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+            });
+            if (!res.ok) {
+                const err = await res.text();
+                toast.error(err || "Failed to revoke extension access.");
+                return;
+            }
+            toast.success("Extension access revoked. You can re-pair anytime.");
+        } catch {
+            toast.error("An unexpected error occurred.");
+        } finally {
+            setIsRevoking(false);
+        }
+    };
 
     useEffect(() => {
         fetchYouTubeData();
@@ -247,6 +269,40 @@ function YouTubeSettingsContent() {
             {/* Additional Content (Videos, Ideas) */}
             {channel && (
                 <div className="space-y-6">
+
+                    {/* Extension Pairing */}
+                    <div className="bg-[#111113] border border-[#1e1e22] rounded-xl p-6">
+                        <h3 className="text-[10px] font-mono uppercase tracking-widest text-zinc-600 border-b border-[#1e1e22] pb-3 mb-6 flex items-center gap-2">
+                            <Copy className="w-3.5 h-3.5" />
+                            Extension Pairing
+                        </h3>
+                        <p className="text-sm text-zinc-500 mb-6">
+                            Link the GapTuber Chrome extension to this account. Generate a one-time pairing code,
+                            then enter it in the extension Settings. Extension credentials are short-lived and stored
+                            separately from your YouTube OAuth tokens.
+                        </p>
+                        <div className="flex flex-col sm:flex-row gap-4">
+                            <Link
+                                href="/auth/extension-pair"
+                                className="flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-lg text-sm font-bold transition-colors"
+                            >
+                                <Copy className="w-4 h-4" />
+                                Generate Pairing Code
+                            </Link>
+                            <button
+                                onClick={revokeExtension}
+                                disabled={isRevoking}
+                                className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg text-sm font-bold text-red-400 border border-red-900/40 bg-red-950/20 hover:bg-red-950/40 disabled:opacity-50 transition-colors"
+                            >
+                                <AlertTriangle className="w-4 h-4" />
+                                {isRevoking ? "Revoking..." : "Revoke Extension Access"}
+                            </button>
+                        </div>
+                        <p className="text-[10px] font-mono text-zinc-600 mt-3 uppercase">
+                            Revoking only disconnects the extension. Your YouTube channel connection and Google account
+                            are not affected.
+                        </p>
+                    </div>
 
                     {/* Recent Videos */}
                     {videos.length > 0 && (

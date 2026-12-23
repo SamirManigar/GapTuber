@@ -393,3 +393,41 @@ export const videoPerformanceSnapshots = pgTable("video_performance_snapshots", 
 
 export type BaselinePerformance = typeof baselinePerformance.$inferSelect;
 export type VideoPerformanceSnapshot = typeof videoPerformanceSnapshots.$inferSelect;
+
+// ─── Extension Pairing Schema ─────────────────────────────────────────────────
+// One-time pairing between the authenticated GapTuber website and the Chrome
+// extension. Pairing codes are short-lived, single-use, user-bound, and hashed
+// at rest. Extension credentials are short-lived JWTs tracked for revocation.
+
+export const pairingCodes = pgTable("pairing_codes", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+        .notNull()
+        .references(() => users.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull(), // bcrypt/sha256 hash of the plaintext code
+    expiresAt: timestamp("expires_at").notNull(),
+    used: integer("used").notNull().default(0), // 0 = unused, 1 = consumed
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+    index("pairing_user_idx").on(table.userId),
+    index("pairing_expires_idx").on(table.expiresAt),
+]);
+
+export const extensionCredentials = pgTable("extension_credentials", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+        .notNull()
+        .references(() => users.id, { onDelete: "cascade" }),
+    credentialId: text("credential_id").notNull().unique(), // JWT jti
+    expiresAt: timestamp("expires_at").notNull(),
+    revoked: integer("revoked").notNull().default(0), // 0 = active, 1 = revoked
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+    index("ext_cred_user_idx").on(table.userId),
+    index("ext_cred_expires_idx").on(table.expiresAt),
+]);
+
+export type PairingCode = typeof pairingCodes.$inferSelect;
+export type NewPairingCode = typeof pairingCodes.$inferInsert;
+export type ExtensionCredential = typeof extensionCredentials.$inferSelect;
+export type NewExtensionCredential = typeof extensionCredentials.$inferInsert;

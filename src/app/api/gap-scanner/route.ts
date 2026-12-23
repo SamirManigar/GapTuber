@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { createGroq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 import { z } from "zod";
-import { db } from "@/db";
-import { scans } from "@/db/schema";
-import { deductUserCredits, getChannelById, getChannelsByUserId } from "@/db/queries";
+import { getTopComments } from "@/lib/youtube-server";
 import { resolveUserFromRequest } from "@/lib/resolve-user";
+import { resolveExtensionUserFromRequest } from "@/lib/extension-auth";
+import { deductUserCredits } from "@/db/queries";
 import { getCorsHeaders } from "@/lib/cors";
 import { rateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
@@ -13,8 +13,7 @@ import { env } from "@/env";
 
 // nodejs runtime required: in-memory rate limiting needs persistent state across requests
 export const runtime = "nodejs";
-export const maxDuration = 300; // Fluid Compute: 5 minute max on Vercel Hobby plan
-
+export const maxDuration = 300;
 
 export async function OPTIONS(req: NextRequest) {
     return new NextResponse(null, { status: 204, headers: getCorsHeaders(req) });
@@ -57,18 +56,28 @@ const ResponseSchema = z.object({
 
 const RequestBodySchema = z.object({
     keyword: z.string().min(1).max(200).default("youtube"),
-    videoTitle: z.string().max(500).default("Unknown Video"),
-    comments: z
-        .array(
-            z.object({
-                text: z.string().max(1000),
-                likeCount: z.number().int().min(0).optional(),
-            })
-        )
-        .min(1)
-        .max(500),
-    channelId: z.string().uuid().optional().or(z.literal("")).transform(v => v || undefined),
+    videoId: z.string().min(1).max(64).describe("YouTube video ID"),
+    consent: z.boolean().default(false).describe("User consent to process comments via AI"),
 });
+
+// ─── Quota tracking (in-memory, per user) ─────────────────────────────────────
+
+const commentQuotaUsage = new Map<string, { count: number; resetAt: number }>();
+const COMMENT_QUOTA_PER_HOUR = 100; // conservative per-user cap
+
+function checkCommentQuota(userId: string): { allowed: boolean; resetMs: number } {
+    const now = Date.now();
+    let entry = commentQuotaUsage.get(userId);
+    if (!entry || now > entry.resetAt) {
+        entry = { count: 0, resetAt: now + 60 * 60 * 1000 };
+        commentQuotaUsage.set(userId, entry);
+    }
+    if (entry.count >= COMMENT_QUOTA_PER_HOUR) {
+        return { allowed: false, resetMs: entry.resetAt - now };
+    }
+    entry.count++;
+    return { allowed: true, resetMs: entry.resetAt - now };
+}
 
 // ─── POST Handler ──────────────────────────────────────────────────────────────
 
@@ -91,10 +100,21 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        const { keyword, videoTitle, comments, channelId = "" } = parsed.data;
+        const { keyword, videoId, consent } = parsed.data;
+
+        // Explicit user consent is required before processing comments via AI
+        if (!consent) {
+            return NextResponse.json(
+                { success: false, error: "Consent required", message: "You must consent to comment processing before mining comments." },
+                { status: 403, headers: corsHeaders }
+            );
+        }
 
         // ── Auth & Credit Check ──
-        const dbUser = await resolveUserFromRequest(req);
+        let dbUser = await resolveUserFromRequest(req);
+        if (!dbUser) {
+            dbUser = await resolveExtensionUserFromRequest(req);
+        }
         if (!dbUser) {
             return NextResponse.json({ success: false, error: "Unauthorized", message: "Please log in to the extension." }, { status: 401, headers: corsHeaders });
         }
@@ -102,18 +122,8 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ success: false, error: "Insufficient credits", message: "You need at least 1 credit to analyze." }, { status: 402, headers: corsHeaders });
         }
 
-        if (channelId) {
-            const targetChannel = await getChannelById(channelId);
-            if (!targetChannel || targetChannel.userId !== dbUser.id) {
-                return NextResponse.json({ success: false, error: "Channel not found." }, { status: 404, headers: corsHeaders });
-            }
-        }
-
-        // Rate limit by user email (if authenticated) or by IP
-        const userEmail = dbUser.email;
-        const rateLimitKey = userEmail
-            ? `gap-scanner:${userEmail}`
-            : `gap-scanner:ip:${req.headers.get("x-forwarded-for") ?? "unknown"}`;
+        // Rate limit + comment API quota
+        const rateLimitKey = `gap-scanner:${dbUser.id}`;
         const { max, windowMs } = RATE_LIMITS.gapScanner;
         const rl = await rateLimit(rateLimitKey, max, windowMs);
         if (!rl.allowed) {
@@ -123,40 +133,43 @@ export async function POST(req: NextRequest) {
             );
         }
 
+        const quota = checkCommentQuota(dbUser.id);
+        if (!quota.allowed) {
+            return NextResponse.json(
+                { success: false, error: "Comment API quota exceeded", message: `Comment mining quota exhausted. Retry in ${Math.ceil(quota.resetMs / 60000)} min.` },
+                { status: 429, headers: corsHeaders }
+            );
+        }
+
+        // ── Fetch comments via YouTube Data API commentThreads.list ──
+        const { getRandomYouTubeApiKey } = await import("@/lib/youtube-server");
+        const apiKey = getRandomYouTubeApiKey();
+        if (!apiKey) {
+            return NextResponse.json(
+                { success: false, error: "YouTube API key not configured." },
+                { status: 503, headers: corsHeaders }
+            );
+        }
+
+        const comments = await getTopComments(videoId, apiKey, 35);
         if (!comments.length) {
             return NextResponse.json(
-                { success: false, error: "No comments provided for analysis." },
-                { status: 400, headers: corsHeaders }
+                { success: false, error: "No comments found for this video (comments may be disabled)." },
+                { status: 404, headers: corsHeaders }
             );
         }
-
-        const keys = [
-            env.GROQ_API_KEY,
-            env.GROQ_API_KEY_2,
-            env.GROQ_API_KEY_3
-        ].filter(Boolean) as string[];
-
-        if (keys.length === 0) {
-            return NextResponse.json(
-                { success: false, error: "Groq API keys not configured." },
-                { status: 500, headers: corsHeaders }
-            );
-        }
-
-
-        // Sort by likes DESC, take top 35, ensure IDs exist
-        const sorted = comments
-            .map(c => ({ ...c, id: crypto.randomUUID() }))
-            .sort((a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0))
-            .slice(0, 35);
 
         // ── Deterministic frustration pre-scoring ─────────────────────────────
-        // Count comments containing frustration/question signals — no AI guessing
         const frustrationPatterns = [
             /\b(why|how|what|when|does|can|could|should|would|is there|isn't|doesn't|won't|can't|didn't|not working|broken|wrong|problem|issue|error|bug|help|confused|lost|unclear|missing|where|still|nobody|anyone)\b/i,
             /\?/,
             /\b(please|fix|need|want|wish|hope|would love|any way|alternative|instead)\b/i,
         ];
+        const sorted = comments
+            .map(c => ({ ...c, id: c.id || crypto.randomUUID() }))
+            .sort((a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0))
+            .slice(0, 35);
+
         const frustratedCount = sorted.filter(c =>
             frustrationPatterns.some(p => p.test(c.text))
         ).length;
@@ -173,7 +186,7 @@ export async function POST(req: NextRequest) {
 Analyze the following viewer comments from one YouTube video to propose testable content hypotheses.
 
 TARGET KEYWORD: "${keyword}"
-VIDEO ANALYZED: "${videoTitle}"
+VIDEO ID: "${videoId}"
 DETERMINISTIC FRUSTRATION SCORE: ${deterministicFrustrationRate}% (pre-computed from ${sorted.length} comments — use this exact number for frustrationRate, do NOT estimate your own)
 
 TOP VIEWER COMMENTS (sorted by likes — higher likes = more viewers agree):
@@ -199,10 +212,22 @@ For commentInsights:
 - topPainPoints: top 5 pain points from comments (short phrases, directly quoted or closely paraphrased)
 - topQuestions: top 5 questions viewers asked that weren't answered`;
 
-
         let object: z.infer<typeof ResponseSchema> | null = null;
         let success = false;
         let lastError: unknown = null;
+
+        const keys = [
+            env.GROQ_API_KEY,
+            env.GROQ_API_KEY_2,
+            env.GROQ_API_KEY_3
+        ].filter(Boolean) as string[];
+
+        if (keys.length === 0) {
+            return NextResponse.json(
+                { success: false, error: "Groq API keys not configured." },
+                { status: 500, headers: corsHeaders }
+            );
+        }
 
         const shuffledKeys = [...keys].sort(() => Math.random() - 0.5);
 
@@ -217,7 +242,7 @@ For commentInsights:
                     ],
                     temperature: 0.2,
                 });
-                
+
                 let rawText = result.text.trim();
                 const start = rawText.indexOf("{");
                 const end = rawText.lastIndexOf("}");
@@ -226,12 +251,11 @@ For commentInsights:
                 } else {
                     rawText = rawText.replace(/```json|```/g, "").trim();
                 }
-                
+
                 const validation = ResponseSchema.safeParse(JSON.parse(rawText));
                 if (!validation.success) throw new Error("AI output failed schema validation");
                 object = validation.data;
 
-                // Validate evidenceComments and structure
                 if (object.gaps && Array.isArray(object.gaps)) {
                     object.gaps = object.gaps.map((gap) => {
                         const evidenceComments = gap.evidenceComments.map((ec) => {
@@ -277,53 +301,19 @@ For commentInsights:
             return NextResponse.json({ success: false, error: "AI service temporarily unavailable (Rate limit)." }, { status: 503, headers: corsHeaders });
         }
 
-        // ── Deduct credit only after AI succeeds (no charge on AI failure) ────────
-        const chargedUser = await deductUserCredits(dbUser.id, 1, "Extension Search Scanner");
+        // ── Deduct credit only after AI succeeds ──
+        const chargedUser = await deductUserCredits(dbUser.id, 1, "Extension Comment Scanner");
         if (!chargedUser) {
             return NextResponse.json({ success: false, error: "Insufficient credits", message: "Your available credit was used by another request." }, { status: 402, headers: corsHeaders });
         }
 
-        const scanId = crypto.randomUUID();
-
-        // ── Persist to DB (non-blocking, fire-and-forget) ───────────────────────
-        try {
-            let targetChannelId = channelId;
-            if (!targetChannelId) {
-                const userChannels = await getChannelsByUserId(dbUser.id);
-                if (userChannels.length > 0) {
-                    targetChannelId = userChannels[0].id;
-                }
-            }
-
-            if (targetChannelId) {
-                await db.insert(scans).values({
-                    id: scanId,
-                    userId: dbUser.id,
-                    channelId: targetChannelId,
-                    keyword,
-                    competitors: [],       // comment mining has no competitor URLs
-                    rawData: {
-                        source: "comment-mine",
-                        collectedAt: new Date().toISOString(),
-                        videoTitle,
-                        commentCount: comments.length,
-                        commentInsights: object.commentInsights,
-                    },
-                    result: {
-                        gaps: object.gaps,
-                        overallOpportunity: object.overallOpportunity,
-                    },
-                    analytics: null,       // no channel analytics for comment mining
-                });
-                logger.info(`[GapScanner] Saved ${object.gaps.length} gaps for ${userEmail} — "${keyword}" on channel ${targetChannelId}`);
-            }
-        } catch (dbErr) {
-            // Non-blocking — user still sees results even if DB save fails
-            logger.error("[GapScanner DB Error]", dbErr);
-        }
+        // ── TRANSIENT processing for P0 ──
+        // Comments are processed and returned but NOT persisted to the database.
+        // No scans.rawData comment storage, no comment retention job, no comment provenance tagging.
+        // Comment persistence safeguards (retention, provenance, deletion) are deferred to P1.
 
         return NextResponse.json(
-            { ...object, success: true, scanId, keyword },
+            { ...object, success: true, keyword, videoId },
             { headers: corsHeaders }
         );
 

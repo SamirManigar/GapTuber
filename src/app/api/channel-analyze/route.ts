@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createGroq } from "@ai-sdk/groq";
 import { generateText } from "ai";
-import { getChannelIdFromHandle, getRandomYouTubeApiKey } from "@/lib/youtube-server";
+import { getChannelIdFromHandle, getRandomYouTubeApiKey, getRecentChannelVideos } from "@/lib/youtube-server";
 import { resolveUserFromRequest } from "@/lib/resolve-user";
 import { deductUserCredits } from "@/db/queries";
+import { resolveExtensionUserFromRequest } from "@/lib/extension-auth";
 import {
     computeChannelMetrics,
     computeKeywordUniqueness,
@@ -88,7 +89,10 @@ export async function POST(req: NextRequest) {
     const { channelUrl, videos, channelInfo: scrapedInfo } = parsed.data;
 
     // ── Auth & Credit Check ──
-    const dbUser = await resolveUserFromRequest(req);
+    let dbUser = await resolveUserFromRequest(req);
+    if (!dbUser) {
+        dbUser = await resolveExtensionUserFromRequest(req);
+    }
     if (!dbUser) {
         return NextResponse.json({ error: "Unauthorized", message: "Please log in to the extension." }, { status: 401, headers: cors });
     }
@@ -106,30 +110,66 @@ export async function POST(req: NextRequest) {
         );
     }
 
-    if (!videos || !videos.length || !scrapedInfo) {
-        return NextResponse.json(
-            { error: "Missing scraped data. Please analyze directly from the channel page using the extension." },
-            { status: 400, headers: cors }
-        );
+    let ytVideos: Array<{
+        title: string;
+        views: number;
+        likes: number;
+        comments: number;
+        uploadDate: string;
+        channel: string;
+        duration: string;
+    }>;
+    let channelName: string;
+    let subscriberCount = 0;
+
+    if (videos && videos.length) {
+        // Extension-provided scraped data path (legacy compatibility)
+        channelName = scrapedInfo?.name || "Unknown Channel";
+        subscriberCount = Number(scrapedInfo?.subscribers) || 0;
+        ytVideos = videos.map((v) => ({
+            title: String(v.title || ""),
+            views: Number(v.views) || 0,
+            likes: Number(v.likes) || 0,
+            comments: Number(v.comments) || 0,
+            uploadDate: String(v.uploadDate || new Date().toISOString()),
+            channel: String(v.channel || channelName),
+            duration: String(v.duration || ""),
+        }));
+    } else {
+        // API-first path: resolve channel ID and fetch recent videos via YouTube API
+        const channelId = await getChannelIdFromHandle(channelUrl, apiKey);
+        if (!channelId) {
+            return NextResponse.json(
+                { error: "Could not resolve YouTube channel from URL." },
+                { status: 400, headers: cors }
+            );
+        }
+        const recent = await getRecentChannelVideos(channelId, apiKey, 20);
+        if (!recent.length) {
+            return NextResponse.json(
+                { error: "No recent videos found for this channel." },
+                { status: 404, headers: cors }
+            );
+        }
+        channelName = recent[0].channel || "Unknown Channel";
+        ytVideos = recent.map((v) => ({
+            title: String(v.title || ""),
+            views: Number(v.views) || 0,
+            likes: Number(v.likes) || 0,
+            comments: Number(v.comments) || 0,
+            uploadDate: String(v.uploadDate || new Date().toISOString()),
+            channel: String(v.channel || channelName),
+            duration: String(v.duration || ""),
+        }));
     }
 
     const channelInfo = {
-        channelName: scrapedInfo.name,
+        channelName,
         handle: new URL(channelUrl).pathname.split("/")[1] || "",
-        subscriberCount: scrapedInfo.subscribers,
-        totalVideoCount: videos.length,
-        description: "Scraped channel analysis"
+        subscriberCount,
+        totalVideoCount: ytVideos.length,
+        description: "Channel analysis via YouTube API"
     };
-
-    const ytVideos = videos.map((v) => ({
-        title: String(v.title || ""),
-        views: Number(v.views) || 0,
-        likes: Number(v.likes) || 0,
-        comments: Number(v.comments) || 0,
-        uploadDate: String(v.uploadDate || new Date().toISOString()),
-        channel: String(v.channel || scrapedInfo.name),
-        duration: String(v.duration || "")
-    }));
 
     // ── Convert to VideoInput (channel-prompts compatible) ───────────────────
     const videoInputs: VideoInput[] = ytVideos.map((v) => ({

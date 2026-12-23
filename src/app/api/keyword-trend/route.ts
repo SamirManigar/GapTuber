@@ -3,6 +3,7 @@ import { z } from "zod";
 import { computeTrendMomentum, type VideoData } from "@/lib/engine/scoring";
 import { getCorsHeaders, optionsResponse } from "@/lib/cors";
 import { resolveUserFromRequest } from "@/lib/resolve-user";
+import { resolveExtensionUserFromRequest } from "@/lib/extension-auth";
 import { rateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { getRandomYouTubeApiKey, getSearchResults } from "@/lib/youtube-server";
 
@@ -16,7 +17,8 @@ export async function OPTIONS(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
     const cors = getCorsHeaders(req);
-    const user = await resolveUserFromRequest(req);
+    let user = await resolveUserFromRequest(req);
+    if (!user) user = await resolveExtensionUserFromRequest(req);
     if (!user) return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401, headers: cors });
 
     const limit = await rateLimit(`keyword-trend:${user.id}`, RATE_LIMITS.keywordTrend.max, RATE_LIMITS.keywordTrend.windowMs);
