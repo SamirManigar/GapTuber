@@ -1,0 +1,162 @@
+# Research Browser — optional user-operated capture workspace
+
+Status: **proof completed 23 Dec 2026** (see "Proof results"). This is an
+optional evidence-capture surface for the GapTuber Research MCP. The MCP
+itself is independent of the browser: it consumes validated evidence
+records (screenshots/CSV the owner explicitly captures and imports) and
+orchestrates research jobs. Nothing here blocks the MCP, and screenshot /
+CSV upload remains a first-class fallback.
+
+## Hard boundaries (non-negotiable)
+
+- The owner manually signs in and manually navigates. No agent may
+  autonomously navigate YouTube/vidIQ, inspect their DOM/network, extract
+  overlay fields, or scrape pages.
+- Never invoke vidIQ MCP/API/AI Coach/AI summarisation or any
+  credit-consuming vidIQ tool. Only the free extension's visible
+  scorecards and permitted exports, captured by the owner.
+- Never ask the owner to paste cookies/passwords into chat. The browser
+  profile is never exposed to subagents, never committed, never copied
+  into the repo.
+- No public VNC, no public CDP. Chrome DevTools Protocol is full
+  unauthenticated browser control: localhost-only, off by default, never
+  port-forwarded or proxied.
+- Scripts never navigate anywhere on their own (`launch.sh` starts at
+  `about:blank`; `proof.mjs` only opens its own local `file://` page).
+
+## Capability matrix (verified 23 Dec 2026 unless marked otherwise)
+
+| Capability | Result |
+|---|---|
+| Chromium binary | `/opt/meta-chromium/chrome` — "Muse Browser 158.0.8127.123" (`Chrome/158.0.8127.123`, UA `Chrome/158.0.0.0`) |
+| Headful launch, no host display | ✅ Headful under Xvfb (`xvfb-run`, 1280×900×24); VM has Xvfb, no `DISPLAY` |
+| Persistent isolated profile | ✅ `~/workspace/gaptuber-research/browser-profile` (outside repo, mode 700, ~5.9 MB after proof). localStorage marker survived full quit + relaunch (twice) |
+| Profile survives VM restart | ⚠️ Not directly tested (cannot restart the VM from here). Profile, unpacked extension and policy file all live on the persistent home disk, and persistence across browser restarts is proven; restart survival is inferred from home persistence, not proven |
+| Startup requirement discovered | ⚠️ This Chromium build **refuses to start** without a Hatch WebGL domain policy: `Hatch WebGL domain policy is required for browser startup`, exit 13. Scripts generate a restrictive allow-list policy (`hatch-webgl-allowed-domains-v1`, **zero WebGL domains by default**, never the all-origins contract) at `~/workspace/gaptuber-research/webgl-policy.txt` + pass its SHA-256. Format verified with the binary's own `--hatch-validate-webgl-allowed-domains --version` validator |
+| Loopback HTTP page | ❌ `http://127.0.0.1:18765/` returned `chrome-error://chromewebdata/` in this build (with and without `--no-proxy-server`). Proof uses a local `file://` page instead |
+| vidIQ extension download (no sign-in/credits) | ✅ Official CRX fetched and unpacked outside the repo (details below). `clients2.google.com` is refused by VM egress (curl 56, CONNECT tunnel 403); `update.googleapis.com` (Google's current official update endpoint) answered 302 → CRX 200 |
+| vidIQ extension registration | ✅ Loaded unpacked via `--load-extension`; service worker target `chrome-extension://pachckjkecffpdphbpmfolblodfkgbhl/background.bundle.js` present in CDP target list on two consecutive launches; id present in profile `Default/Preferences` → `extensions.settings` |
+| Extension persistence model | ⚠️ **Per-launch, not a Web Store install.** Relaunching *without* `--load-extension` → extension absent (proven). `launch.sh` re-passes the flag every launch, and both the unpacked files and profile persist on disk, so the extension + its stored state survive restarts *as long as launches go through `launch.sh`*. No auto-update: re-run `fetch-vidiq.sh` to update |
+| YouTube/vidIQ reachability from this profile | ❓ **Not tested** — navigating youtube.com was out of scope for the proof. Egress is proxied/filtered (see `clients2.google.com` 403), so reachability must be confirmed by the owner in a user-visible session before relying on it |
+| User-visible remote view of *this* profile | ❌ **Not available from repo code.** Xvfb is headful-but-invisible: nobody can see or click it. There is no VNC/noVNC in these scripts, and adding a public one is forbidden |
+| Muse cloud-browser takeover | ⚠️ User-visible and owner-operable, but it is a **separate Muse-managed profile**: repo code cannot install the vidIQ extension into it, cannot point it at `browser-profile`, and cannot control its profile/extensions |
+| Sandbox | ⚠️ `--no-sandbox` is required because the VM runs as root. Prefer a dedicated Google account for research capture, not a primary personal account |
+| CDP | Localhost-only (`127.0.0.1:19223`), used by `proof.mjs` for the local proof page only; `launch.sh` leaves it **off** unless `RESEARCH_BROWSER_CDP=1` |
+
+### The honest gap
+
+The browser/profile/extension mechanics all work on the VM. What does
+**not** exist yet is a secure, user-visible way for the owner to see and
+operate *this* Xvfb session to sign in. Until Muse provides a
+short-lived, authenticated remote view of a VM Chromium session (or an
+equivalent owner-operated surface), do not fake this capability and do
+not sign in on the owner's behalf. Use the fallback below.
+
+## Owner setup / capture options (in order)
+
+1. **Screenshot/CSV upload (works today, recommended default).** Owner
+   captures vidIQ scorecards/exports wherever they already use vidIQ and
+   uploads screenshots/CSV; the MCP imports only that user-selected
+   evidence. No local-PC dependency is forced — any device the owner
+   already has works, and the MCP does not care where capture happened.
+2. **Muse cloud-browser takeover (user-visible, no extension control).**
+   Owner signs in manually in the Muse cloud browser and manually
+   navigates; capture is screenshot-based. The vidIQ extension cannot be
+   installed there via repo code, so vidIQ overlays may be unavailable in
+   that surface — verify before promising scorecard capture from it.
+3. **This VM profile (prepared, awaiting a remote-view route).** Profile
+   + vidIQ extension are ready at the paths below. The missing piece is
+   purely the owner-visible display/input channel. If/when Muse offers
+   an authenticated, short-lived remote view of the VM session: launch
+   via `launch.sh`, owner signs in to YouTube/vidIQ themselves inside
+   that view, manually navigates, explicitly triggers each
+   screenshot/CSV capture, and only that evidence is imported. Never
+   expose the session via public VNC/CDP or a long-lived unauthenticated
+   link.
+
+## Exact commands
+
+All paths outside the repo hold state; only the scripts and this doc are
+in the repo. Never commit the profile, CRX, or unpacked extension.
+
+```bash
+cd ~/workspace/gaptuber-audit/repo   # branch: feat/research-mcp-foundation
+
+# 1. Fetch + unpack the official vidIQ extension (no sign-in, no credits,
+#    no youtube.com). Tries clients2.google.com, then update.googleapis.com.
+bash scripts/research-browser/fetch-vidiq.sh
+# -> ~/workspace/gaptuber-research/vidiq-extension/{vidiq.crx,unpacked/}
+
+# 2. Persistence + extension proof (local file page only; CDP on
+#    127.0.0.1:19223 for the proof duration only). Prints JSON, exit 0 = pass.
+node scripts/research-browser/proof.mjs
+node scripts/research-browser/proof.mjs \
+  --extension-dir ~/workspace/gaptuber-research/vidiq-extension/unpacked
+
+# 3. Launch the capture browser headful under Xvfb (about:blank; the
+#    owner navigates manually in a user-visible session — see gap above).
+EXTENSION_DIR=~/workspace/gaptuber-research/vidiq-extension/unpacked \
+  bash scripts/research-browser/launch.sh
+```
+
+Useful overrides: `RESEARCH_BROWSER_PROFILE`, `RESEARCH_BROWSER_CHROME`,
+`RESEARCH_BROWSER_WEBGL_DOMAINS` (comma-separated registrable domains to
+allow WebGL for, e.g. `google.com,vidiq.com,youtube.com` — only if a page
+the owner uses actually needs WebGL; default none),
+`RESEARCH_BROWSER_CDP=1` (localhost-only CDP; see warning in `launch.sh`).
+
+## Proof results — 23 Dec 2026 (UTC)
+
+Environment: Chromium `/opt/meta-chromium/chrome` 158.0.8127.123, Xvfb
+present, no `DISPLAY`, Node v24.22.1. No YouTube/vidIQ navigation, no
+sign-in, no credits at any point.
+
+1. **Bare launch fails (discovered requirement).** Without a WebGL domain
+   policy the binary exits 13: `Hatch WebGL domain policy is required for
+   browser startup`, creating no profile. With the generated restrictive
+   policy (header-only, zero domains) it launches headful under Xvfb.
+   Benign noise: repeated `dbus/bus.cc` errors (no system bus on the VM).
+2. **Persistence — PASS** (`2026-12-23T15:45:56Z`, exit 0). Run 1 wrote
+   localStorage marker `proof-2026-12-23T15:45:56.547Z` on
+   `file:///home/hatch/workspace/gaptuber-research/proof-page.html`;
+   browser quit gracefully; run 2 (same profile) read back the identical
+   marker. `persistencePassed: true`. (Loopback HTTP proof page failed
+   first with `chrome-error://chromewebdata/`; switched to `file://`.)
+3. **vidIQ fetch — PASS via fallback endpoint.** `clients2.google.com`:
+   curl exit 56, `CONNECT tunnel failed, response 403` (VM egress).
+   `update.googleapis.com`: HTTP 200 after 302. CRX3 (`Cr24`), 20,724,211
+   bytes, sha256
+   `e85666a92667d8515b0a75a1185d6c9071a0ec51eab620cdc14e1df1db04d67d`,
+   unpacked 641 files. Manifest: name `vidIQ Vision for YouTube`,
+   version `3.254.0`, `manifest_version` 3, `key` present (pins the
+   unpacked id to the published `pachckjkecffpdphbpmfolblodfkgbhl`).
+4. **Extension registration — PASS** (`2026-12-23T15:46:21Z`, exit 0).
+   Runs 1 and 2 both listed CDP target
+   `service_worker chrome-extension://pachckjkecffpdphbpmfolblodfkgbhl/background.bundle.js`;
+   profile `Default/Preferences` `extensions.settings` contained
+   `pachckjkecffpdphbpmfolblodfkgbhl` (plus two built-in component
+   extensions). Marker persistence passed again in the same run.
+   Run 3 **without** `--load-extension`: no extension targets
+   (`extensionPresentWithoutLoadFlag: false`) while the marker still read
+   back — confirming per-launch loading + durable profile state.
+5. **`launch.sh` smoke test — PASS.** With `EXTENSION_DIR` set it started
+   headful under Xvfb, stayed up for the 12 s test window, and exited
+   cleanly on SIGTERM with no leftover Chromium/Xvfb processes.
+
+## Security rules recap
+
+- Profile/CRX/unpacked extension live outside the repo
+  (`~/workspace/gaptuber-research/`), profile mode 700; never commit,
+  share, or hand to subagents. Treat the profile as credential material
+  once the owner signs in.
+- CDP/VNC: never public, never proxied/port-forwarded; CDP off by
+  default, localhost-only when explicitly enabled for local proof work.
+- WebGL policy: restrictive allow-list only; never the all-origins
+  contract; add domains only on demonstrated need.
+- `--no-sandbox` (root VM): dedicated research Google account preferred.
+- Extension updates are manual (`fetch-vidiq.sh`); check the printed
+  version/sha256/manifest after each fetch. Only ever fetch from Google's
+  official update endpoints — never a third-party CRX mirror.
+- If the owner ever stops using this profile, delete
+  `~/workspace/gaptuber-research/browser-profile` to destroy the stored
+  sign-in state.

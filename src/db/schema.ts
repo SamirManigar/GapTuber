@@ -512,3 +512,181 @@ export const pendingAdjustments = pgTable("pending_adjustments", {
 ]);
 
 export type PendingAdjustment = typeof pendingAdjustments.$inferSelect;
+
+// ─── Research MCP foundation ────────────────────────────────────────────────
+// Compliant research runs: owner-only YouTube API data, user-supplied vidIQ
+// manual imports (private per user, never shared cross-tenant), external-web
+// references and user-supplied video content. No automated browsing/scraping
+// of YouTube, no vidIQ MCP/API/AI-credit use, no cross-owner aggregation of
+// YouTube API data. evidence_sources.expires_at carries the 30-day retention
+// deadline for YouTube API data (null = no policy expiry, e.g. user imports).
+export const researchRuns = pgTable("research_runs", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id").references(() => channels.id, { onDelete: "set null" }),
+    goal: text("goal").notNull(),
+    language: text("language").notNull(),
+    regions: jsonb("regions").$type<string[]>().notNull().default([]),
+    audience: text("audience").notNull(),
+    format: text("format").notNull(),
+    // intake | niche | sample_plan | evidence | analysis | plan | report | production
+    phase: text("phase").notNull().default("intake"),
+    // active | paused | cancelled | completed
+    status: text("status").notNull().default("active"),
+    progress: integer("progress").notNull().default(0),
+    blockers: jsonb("blockers").$type<string[]>().notNull().default([]),
+    retryCount: integer("retry_count").notNull().default(0),
+    reportVersion: integer("report_version").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("research_runs_user_idx").on(table.userId),
+    index("research_runs_user_status_idx").on(table.userId, table.status),
+    index("research_runs_channel_idx").on(table.channelId),
+]);
+
+export const nicheCandidates = pgTable("niche_candidates", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    parentId: uuid("parent_id"),
+    // broad | sub | hyper
+    level: text("level").notNull(),
+    title: text("title").notNull(),
+    rationale: text("rationale").notNull(),
+    // observation = directly supported by evidence; interpretation = inferred
+    label: text("label").notNull().default("interpretation"),
+    evidenceIds: jsonb("evidence_ids").$type<string[]>().notNull().default([]),
+    score: real("score"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("niche_candidates_run_idx").on(table.runId),
+    index("niche_candidates_user_run_idx").on(table.userId, table.runId),
+]);
+
+export const evidenceSources = pgTable("evidence_sources", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    // youtube_owner | vidiq_manual_import | licensed_provider | external_web | video_content | user_supplied
+    sourceType: text("source_type").notNull(),
+    // search | video | channel | article | transcript | other
+    pageType: text("page_type"),
+    reference: text("reference"),
+    provenance: jsonb("provenance").$type<Record<string, unknown>>().notNull().default({}),
+    observedAt: timestamp("observed_at", { withTimezone: true }),
+    fetchedAt: timestamp("fetched_at", { withTimezone: true }),
+    // Retention deadline (YouTube API data: fetched_at + 30 days). Rows past
+    // this instant must be deleted by the retention sweep.
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    confidence: text("confidence").notNull().default("medium"),
+    isPrivate: boolean("is_private").notNull().default(true),
+    rawRef: text("raw_ref"),
+    sanitizedFields: jsonb("sanitized_fields").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("evidence_sources_run_idx").on(table.runId),
+    index("evidence_sources_user_run_idx").on(table.userId, table.runId),
+    index("evidence_sources_expires_idx").on(table.expiresAt),
+    index("evidence_sources_source_type_idx").on(table.sourceType),
+]);
+
+export const competitorReferences = pgTable("competitor_references", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    reference: text("reference").notNull(),
+    sourceType: text("source_type").notNull(),
+    notes: text("notes"),
+    evidenceId: uuid("evidence_id").references(() => evidenceSources.id, { onDelete: "set null" }),
+    fields: jsonb("fields").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    uniqueIndex("competitor_references_run_reference_unique").on(table.runId, table.reference),
+    index("competitor_references_user_run_idx").on(table.userId, table.runId),
+]);
+
+export const videoSamples = pgTable("video_samples", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    competitorId: uuid("competitor_id").references(() => competitorReferences.id, { onDelete: "set null" }),
+    evidenceId: uuid("evidence_id").references(() => evidenceSources.id, { onDelete: "set null" }),
+    reference: text("reference").notNull(),
+    title: text("title"),
+    format: text("format"),
+    // metadata_only | screenshot_only | notes_only | transcript_supplied
+    // Never "watched" unless authorized content was actually reviewed.
+    reviewLevel: text("review_level").notNull().default("metadata_only"),
+    fields: jsonb("fields").$type<Record<string, unknown>>().notNull().default({}),
+    notes: text("notes"),
+    thumbnailRef: text("thumbnail_ref"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("video_samples_run_idx").on(table.runId),
+    index("video_samples_user_run_idx").on(table.userId, table.runId),
+    index("video_samples_competitor_idx").on(table.competitorId),
+]);
+
+export const analysisResults = pgTable("analysis_results", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    version: integer("version").notNull().default(1),
+    evidenceStrength: text("evidence_strength").notNull().default("low"),
+    result: jsonb("result").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("analysis_results_user_run_idx").on(table.userId, table.runId),
+]);
+
+export const videoPlans = pgTable("video_plans", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    version: integer("version").notNull().default(1),
+    plan: jsonb("plan").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("video_plans_user_run_idx").on(table.userId, table.runId),
+]);
+
+export const productionManifests = pgTable("production_manifests", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id").notNull().references(() => researchRuns.id, { onDelete: "cascade" }),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    style: text("style").notNull(),
+    // proposal_only until the user separately authorizes production work
+    status: text("status").notNull().default("proposal_only"),
+    manifest: jsonb("manifest").$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    index("production_manifests_user_run_idx").on(table.userId, table.runId),
+]);
+
+// Scoped service tokens for MCP/agent access. Only the SHA-256 hash is
+// stored; the raw token is shown to the user once at creation.
+export const researchTokens = pgTable("research_tokens", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    name: text("name"),
+    tokenHash: text("token_hash").notNull(),
+    scopes: jsonb("scopes").$type<string[]>().notNull().default([]),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    uniqueIndex("research_tokens_token_hash_unique").on(table.tokenHash),
+    index("research_tokens_user_idx").on(table.userId),
+]);
+
+export type ResearchRun = typeof researchRuns.$inferSelect;
+export type NicheCandidate = typeof nicheCandidates.$inferSelect;
+export type EvidenceSource = typeof evidenceSources.$inferSelect;
+export type CompetitorReference = typeof competitorReferences.$inferSelect;
+export type VideoSample = typeof videoSamples.$inferSelect;
+export type AnalysisResult = typeof analysisResults.$inferSelect;
+export type VideoPlan = typeof videoPlans.$inferSelect;
+export type ProductionManifest = typeof productionManifests.$inferSelect;
+export type ResearchToken = typeof researchTokens.$inferSelect;
