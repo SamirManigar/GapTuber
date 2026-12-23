@@ -2,64 +2,36 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { lemonSqueezySetup, createCheckout } from "@lemonsqueezy/lemonsqueezy.js";
 import { withPaymentRateLimit } from "@/lib/security";
-
-lemonSqueezySetup({ apiKey: process.env.LEMONSQUEEZY_API_KEY || "" });
-
-const STORE_ID = process.env.LEMONSQUEEZY_STORE_ID || "";
-
-// Variant IDs defined server-side — NEVER trusted from client input
-const PLAN_VARIANT_MAP: Record<string, string> = {
-    lite: process.env.LEMONSQUEEZY_LITE_VARIANT_ID || "",
-    pro: process.env.LEMONSQUEEZY_PRO_VARIANT_ID || "",
-    lifetime: process.env.LEMONSQUEEZY_LIFETIME_VARIANT_ID || "",
-};
+import { isPlanKey, getLemonSqueezyConfig, missingLsEnvNames } from "@/lib/payments/plans";
 
 export async function POST(req: NextRequest) {
     try {
-        // ── 1. Auth check ─────────────────────────────────────────────────────
         const session = await auth();
         if (!session?.user?.id || !session?.user?.email) {
             return new NextResponse("Unauthorized", { status: 401 });
         }
-
         const userId = session.user.id;
-
-        // ── 2. Rate limiting — max 3 checkout attempts per minute ─────────────
-        const allowed = await withPaymentRateLimit(userId);
-        if (!allowed) {
+        if (!(await withPaymentRateLimit(userId))) {
             return new NextResponse("Too many requests. Please wait before trying again.", { status: 429 });
         }
+        const body = await req.json().catch(() => null);
+        const planKey = body?.plan;
+        if (!isPlanKey(planKey)) return new NextResponse("Invalid plan selected", { status: 400 });
 
-        // ── 3. Parse and strictly validate plan ───────────────────────────────
-        const body = await req.json();
-        const { plan } = body;
-
-        if (!plan || !(plan in PLAN_VARIANT_MAP)) {
-            return new NextResponse("Invalid plan selected", { status: 400 });
-        }
-
-        const variantId = PLAN_VARIANT_MAP[plan];
-
-        if (!variantId || !STORE_ID) {
-            console.error("[LS_CHECKOUT] Missing environment variables — gateway not configured");
+        const config = getLemonSqueezyConfig(process.env, { requireWebhook: true });
+        const variantId = config?.variantIds[planKey];
+        if (!config || !variantId) {
+            console.error("[LS_CHECKOUT] Lemon Squeezy not configured; missing:",
+                missingLsEnvNames().join(", ") || "variant");
             return new NextResponse("Payment gateway not configured", { status: 500 });
         }
-
+        lemonSqueezySetup({ apiKey: config.apiKey });
         const returnUrl = `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/dashboard`;
-
-        // ── 4. Create the Lemon Squeezy checkout ─────────────────────────────
-        const { data, error } = await createCheckout(STORE_ID, variantId, {
-            checkoutOptions: {
-                embed: false,
-                media: true,
-                logo: true,
-            },
+        const { data, error } = await createCheckout(config.storeId, variantId, {
+            checkoutOptions: { embed: false, media: true, logo: true },
             checkoutData: {
                 email: session.user.email,
-                custom: {
-                    user_id: userId,
-                    plan: plan,
-                },
+                custom: { user_id: userId, plan: planKey },
             },
             productOptions: {
                 enabledVariants: [parseInt(variantId)],
@@ -67,19 +39,17 @@ export async function POST(req: NextRequest) {
                 receiptButtonText: "Go to Dashboard",
                 receiptThankYouNote: "Thank you for upgrading! Your credits have been added.",
             },
+            // Explicit mode: test checkouts only when operator opted in.
+            testMode: config.testMode,
             expiresAt: null,
         });
-
         if (error || !data?.data?.attributes?.url) {
             console.error("[LS_CHECKOUT_ERROR]", error);
             return new NextResponse("Failed to create checkout session", { status: 500 });
         }
-
         return NextResponse.json({ url: data.data.attributes.url });
-
     } catch (err) {
         console.error("[LS_CHECKOUT_ERROR]", err);
-        // Never expose internal error details to the client
         return new NextResponse("Internal Server Error", { status: 500 });
     }
 }

@@ -1,4 +1,4 @@
-import { pgTable, uuid, text, timestamp, jsonb, index, integer, real, uniqueIndex, unique, bigint, varchar } from "drizzle-orm/pg-core";
+import { pgTable, uuid, text, timestamp, jsonb, index, integer, real, uniqueIndex, unique, bigint, varchar, boolean } from "drizzle-orm/pg-core";
 
 export const users = pgTable("users", {
     id: uuid("id").defaultRandom().primaryKey(),
@@ -393,3 +393,28 @@ export const videoPerformanceSnapshots = pgTable("video_performance_snapshots", 
 
 export type BaselinePerformance = typeof baselinePerformance.$inferSelect;
 export type VideoPerformanceSnapshot = typeof videoPerformanceSnapshots.$inferSelect;
+
+// ─── Payment Events (audit + idempotency) ────────────────────────────────────
+// One row per processed payment event. The unique (provider, event_key)
+// constraint is the concurrency-safe idempotency mechanism for entitlement
+// grants/revocations: claim + user mutation happen in one transaction.
+// Never store card data, signatures, or secrets here.
+export const paymentEvents = pgTable("payment_events", {
+    id: uuid("id").defaultRandom().primaryKey(),
+    provider: text("provider").notNull(),
+    eventKey: text("event_key").notNull(),
+    eventType: text("event_type").notNull(),
+    userId: uuid("user_id"),
+    plan: text("plan"),
+    amount: integer("amount"),
+    currency: text("currency"),
+    status: text("status").notNull(),
+    testMode: boolean("test_mode").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+    uniqueIndex("payment_events_provider_key_unique").on(table.provider, table.eventKey),
+    index("payment_events_user_idx").on(table.userId),
+    index("payment_events_created_idx").on(table.createdAt),
+]);
+
+export type PaymentEvent = typeof paymentEvents.$inferSelect;

@@ -2,78 +2,44 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import Razorpay from "razorpay";
 import { withPaymentRateLimit, getCachedOrder, cacheOrder } from "@/lib/security";
-
-const razorpay = new Razorpay({
-    key_id: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || "dummy",
-    key_secret: process.env.RAZORPAY_KEY_SECRET || "dummy",
-});
-
-const PLAN_PRICES: Record<string, number> = {
-    lite: 299 * 100,       // ₹299 in paise
-    pro: 799 * 100,        // ₹799 in paise
-    lifetime: 4999 * 100,  // ₹4,999 in paise (Pro Credit Pack)
-};
+import { PLANS, isPlanKey, getRazorpayConfig } from "@/lib/payments/plans";
 
 export async function POST(req: NextRequest) {
     try {
-        // ── 1. Auth check ─────────────────────────────────────────────────────
-        const session = await auth();
-        if (!session?.user?.id) {
-            return new NextResponse("Unauthorized", { status: 401 });
+        const config = getRazorpayConfig();
+        if (!config) {
+            console.error("[RAZORPAY_ORDER] Razorpay not configured (missing/invalid key id or secret)");
+            return new NextResponse("Payment gateway not configured", { status: 500 });
         }
-
+        const session = await auth();
+        if (!session?.user?.id) return new NextResponse("Unauthorized", { status: 401 });
         const userId = session.user.id;
 
-        // ── 2. Rate limiting — max 3 checkout attempts per minute ─────────────
-        const allowed = await withPaymentRateLimit(userId);
-        if (!allowed) {
+        if (!(await withPaymentRateLimit(userId))) {
             return new NextResponse("Too many requests. Please wait before trying again.", { status: 429 });
         }
+        const body = await req.json().catch(() => null);
+        const planKey = body?.plan;
+        if (!isPlanKey(planKey)) return new NextResponse("Invalid plan selected", { status: 400 });
+        const plan = PLANS[planKey];
 
-        // ── 3. Parse and strictly validate plan (never trust client for price) ─
-        const body = await req.json();
-        const { plan } = body;
-
-        if (!plan || !(plan in PLAN_PRICES)) {
-            return new NextResponse("Invalid plan selected", { status: 400 });
-        }
-
-        const amountINR = PLAN_PRICES[plan];
-
-        // ── 4. Idempotency — if user just created this order, return cached one ─
-        const cached = await getCachedOrder(userId, plan);
+        const cached = await getCachedOrder(userId, planKey);
         if (cached) {
-            console.log(`[RAZORPAY_ORDER] Returning cached order ${cached} for user ${userId}`);
-            return NextResponse.json({
-                id: cached,
-                currency: "INR",
-                amount: amountINR,
-            });
+            return NextResponse.json({ id: cached, currency: plan.currencyInr, amount: plan.amountPaise });
         }
-
-        // ── 5. Create the Razorpay order ──────────────────────────────────────
+        const razorpay = new Razorpay({ key_id: config.keyId, key_secret: config.keySecret });
         const order = await razorpay.orders.create({
-            amount: amountINR,
-            currency: "INR",
+            amount: plan.amountPaise,
+            currency: plan.currencyInr,
             receipt: `rcpt_${userId.slice(0, 8)}_${Date.now()}`,
-            notes: {
-                userId,
-                plan,
-            },
+            // Notes are the server-authoritative owner/plan record that
+            // verify-payment and the webhook validate against.
+            notes: { userId, plan: planKey },
         });
-
-        // ── 6. Cache the order ID to prevent duplicate orders ─────────────────
-        await cacheOrder(userId, plan, order.id as string);
-
-        return NextResponse.json({
-            id: order.id,
-            currency: order.currency,
-            amount: order.amount,
-        });
-
+        await cacheOrder(userId, planKey, order.id as string);
+        return NextResponse.json({ id: order.id, currency: order.currency, amount: order.amount });
     } catch (err) {
         console.error("[RAZORPAY_ORDER_ERROR]", err);
-        // Never expose internal error details to the client
         return new NextResponse("Internal Server Error", { status: 500 });
     }
 }

@@ -44,19 +44,51 @@ try {
     errors.push("NEXT_PUBLIC_APP_URL is not a valid URL");
 }
 
-const razorpayReady = [
+const razorpayVars = [
     "NEXT_PUBLIC_RAZORPAY_KEY_ID",
     "RAZORPAY_KEY_SECRET",
     "RAZORPAY_WEBHOOK_SECRET",
-].every((name) => process.env[name]?.trim());
-const lemonReady = [
+];
+const lemonVars = [
     "LEMONSQUEEZY_API_KEY",
     "LEMONSQUEEZY_STORE_ID",
     "LEMONSQUEEZY_WEBHOOK_SECRET",
+    "LEMONSQUEEZY_LITE_VARIANT_ID",
     "LEMONSQUEEZY_PRO_VARIANT_ID",
-].every((name) => process.env[name]?.trim());
+    "LEMONSQUEEZY_LIFETIME_VARIANT_ID",
+    "LEMONSQUEEZY_TEST_MODE",
+];
+const present = (names) => names.filter((n) => process.env[n]?.trim());
+const razorpayPresent = present(razorpayVars);
+const lemonPresent = present(lemonVars);
+const razorpayReady = razorpayPresent.length === razorpayVars.length;
+const lemonReady = lemonPresent.length === lemonVars.length;
+// Partial configuration is an error: checkout/webhooks fail closed, so a
+// half-configured provider means broken fulfilment, not a safe fallback.
+if (razorpayPresent.length > 0 && !razorpayReady) {
+    errors.push(`Razorpay partially configured; missing: ${razorpayVars.filter((n) => !process.env[n]?.trim()).join(", ")}`);
+}
+if (lemonPresent.length > 0 && !lemonReady) {
+    errors.push(`Lemon Squeezy partially configured; missing: ${lemonVars.filter((n) => !process.env[n]?.trim()).join(", ")}`);
+}
 if (!razorpayReady && !lemonReady) {
     errors.push("No complete payment provider configuration was found");
+}
+// Report mode from safe indicators only — never print credential values.
+const rzpKeyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() ?? "";
+if (rzpKeyId.startsWith("rzp_test_")) {
+    warnings.push("Razorpay is in TEST mode (rzp_test_ key): real payments will not be accepted");
+} else if (rzpKeyId.startsWith("rzp_live_")) {
+    console.log("Razorpay mode: live (rzp_live_ key present)");
+} else if (rzpKeyId) {
+    errors.push("NEXT_PUBLIC_RAZORPAY_KEY_ID has an unrecognised prefix (expected rzp_test_ or rzp_live_)");
+}
+if (process.env.LEMONSQUEEZY_TEST_MODE?.trim() === "true") {
+    warnings.push("Lemon Squeezy is in TEST mode (LEMONSQUEEZY_TEST_MODE=true)");
+} else if (process.env.LEMONSQUEEZY_TEST_MODE?.trim() === "false") {
+    console.log("Lemon Squeezy mode: live (LEMONSQUEEZY_TEST_MODE=false)");
+} else if (process.env.LEMONSQUEEZY_TEST_MODE?.trim()) {
+    errors.push("LEMONSQUEEZY_TEST_MODE must be exactly true or false");
 }
 if (!process.env.NEXT_PUBLIC_SENTRY_DSN) {
     warnings.push("NEXT_PUBLIC_SENTRY_DSN is missing; production errors will have limited visibility");
@@ -69,6 +101,7 @@ if (!errors.length) {
             SELECT
                 to_regclass('public.baseline_performance') IS NOT NULL AS has_baselines,
                 to_regclass('public.video_performance_snapshots') IS NOT NULL AS has_snapshots,
+                to_regclass('public.payment_events') IS NOT NULL AS has_payment_events,
                 EXISTS (
                     SELECT 1 FROM information_schema.columns
                     WHERE table_schema = 'public'
@@ -77,8 +110,8 @@ if (!errors.length) {
                 ) AS has_outcomes
         `);
         const state = schemaCheck[0];
-        if (!state?.has_baselines || !state?.has_snapshots || !state?.has_outcomes) {
-            errors.push("Outcome-learning database migration has not been applied");
+        if (!state?.has_baselines || !state?.has_snapshots || !state?.has_outcomes || !state?.has_payment_events) {
+            errors.push("Database migrations have not been fully applied (outcome-learning and/or payment_events missing)");
         }
     } catch (error) {
         errors.push(`Database readiness check failed: ${error instanceof Error ? error.message : "unknown error"}`);
