@@ -35,7 +35,13 @@ still runs the previous code until the owner approves merge + deploy.
     subscription or one-time purchase). `users.tier` is a cache of the
     recomputed effective tier across active entitlements, so refunding
     one purchase never revokes unrelated subscription/lifetime access.
-    Legacy tiers with no entitlement rows are grandfathered.
+  - Legacy preservation: a pre-Paddle non-free `users.tier` is snapshotted
+    as an explicit `source='legacy'` entitlement (active, 0 credits, no
+    Paddle ids) inside the transaction that creates the user's first
+    Paddle entitlement. It participates in tier recompute, is never
+    mutated by Paddle events (cancel/refund/chargeback), and stays until
+    an owner-approved customer transition policy removes it. Partial
+    unique index guarantees at most one legacy row per user.
   - Ordering: `occurred_at` guards every entitlement-affecting update
     (transaction, subscription, adjustment). A stale
     `transaction.completed` still credits its paid period exactly once
@@ -43,8 +49,18 @@ still runs the previous code until the owner approves merge + deploy.
   - `transaction.payment_failed` records only. `subscription.*` syncs
     entitlement status (cancel keeps tier until period end, then expiry
     downgrades; past_due keeps tier during recovery; paused downgrades).
+  - Unknown subscription statuses never grant or corrupt access: the
+    event is recorded as `manual_review_unknown_status`, acked, and
+    nothing changes. Only active/trialing/past_due/paused/canceled (plus
+    scheduled changes) sync state.
   - `adjustment.*` refunds/chargebacks revoke only the original
-    transaction's credits, proportionally and cumulative-capped in the
+    transaction's credits, resolved deterministically via the grant
+    event's `entitlement_id` linkage (exact transaction-id match is the
+    only fallback for pre-linkage rows). If the original purchase cannot
+    be uniquely resolved — never by user+plan search, which is ambiguous
+    with multiple same-plan subscriptions — the adjustment is parked in
+    `pending_adjustments` as `manual_review` and nothing is deducted.
+    Amounts are proportional and cumulative-capped in the
     same transaction (duplicate/concurrent adjustments deduct once).
     An adjustment arriving before its grant is recorded is parked in
     `pending_adjustments` (acked, not rejected) and applied exactly once

@@ -29,6 +29,7 @@ export interface PaymentEventRecord {
     status: string;
     testMode: boolean;
     paddleTransactionId?: string | null;
+    entitlementId?: string | null;
     occurredAt?: string | null;
 }
 
@@ -62,6 +63,7 @@ export type EntitlementStatus =
     | "past_due" | "refunded" | "chargeback";
 
 export interface EntitlementRecord {
+    id?: string;
     userId: string;
     source: "paddle_subscription" | "paddle_one_time" | "legacy";
     plan: PlanKey;
@@ -78,9 +80,9 @@ export interface EntitlementRecord {
 const TIER_RANK: Record<Tier, number> = { free: 0, lite: 1, pro: 2, lifetime: 3 };
 
 /**
- * Effective tier from entitlements. Returns null when the user has no
- * entitlement rows at all — caller must keep the legacy tier
- * (grandfathering) instead of downgrading.
+ * Effective tier from entitlements (including a preserved source='legacy'
+ * row). Returns null when the user has no entitlement rows at all —
+ * caller must keep the current tier instead of downgrading.
  */
 export function computeEffectiveTier(
     rows: Pick<EntitlementRecord, "tier" | "status" | "currentPeriodEndsAt">[],

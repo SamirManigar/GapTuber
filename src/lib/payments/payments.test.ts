@@ -56,6 +56,20 @@ class FakeStore implements PaymentStore {
         return true;
     }
 
+    private entSeq = 0;
+    private ensureLegacy(userId: string) {
+        const user = this.users.get(userId)!;
+        if (!["lite", "pro", "lifetime"].includes(user.tier)) return;
+        if (this.entitlements.some((e) => e.userId === userId)) return;
+        this.entitlements.push({
+            id: `ent_${++this.entSeq}`, userId, source: "legacy",
+            plan: user.tier as PlanKey, tier: user.tier as PlanKey,
+            paddleSubscriptionId: null, paddleTransactionId: null,
+            status: "active", currentPeriodEndsAt: null,
+            creditsGranted: 0, creditsRevoked: 0, lastEventAt: null,
+        });
+    }
+
     private recompute(userId: string) {
         const rows = this.entitlements.filter((e) => e.userId === userId);
         const effective = computeEffectiveTier(rows, NOW);
@@ -91,12 +105,32 @@ class FakeStore implements PaymentStore {
         const grant = rows.find((r) => r.status === "grant" && r.userId && r.plan);
         if (!grant?.userId || !grant.plan) return null;
         const plan = PLANS[grant.plan];
-        const entitlement = this.entitlements.find(
-            (e) => e.paddleTransactionId === args.transactionId,
-        ) ?? this.entitlements.find(
-            (e) => e.userId === grant.userId && e.plan === grant.plan &&
-                e.source === "paddle_subscription",
-        );
+        // Deterministic association only: grant.entitlementId, else exact
+        // transaction-id match. Never user+plan (ambiguous same-plan subs).
+        let entitlement: EntitlementRecord | undefined;
+        if (grant.entitlementId) {
+            entitlement = this.entitlements.find(
+                (e) => e.id === grant.entitlementId && e.userId === grant.userId,
+            );
+        } else {
+            const byTxn = this.entitlements.filter(
+                (e) => e.paddleTransactionId === args.transactionId,
+            );
+            if (byTxn.length === 1 && byTxn[0].userId === grant.userId) {
+                entitlement = byTxn[0];
+            }
+        }
+        if (!entitlement) {
+            if (!this.pending.some((p) => p.adjustmentId === args.adjustmentId)) {
+                this.pending.push({
+                    adjustmentId: args.adjustmentId,
+                    transactionId: args.transactionId, action: args.action,
+                    amount: args.amount, currency: args.currency,
+                    occurredAt: args.occurredAt, status: "manual_review",
+                });
+            }
+            return { creditsDelta: 0, manualReview: true };
+        }
         const money = (statuses: string[]) => rows
             .filter((r) => statuses.includes(r.status))
             .reduce((s, r) => s + (r.amount ?? 0), 0);
@@ -198,6 +232,7 @@ class FakeStore implements PaymentStore {
                 user.paddleSubscriptionStatus = "active";
                 user.paddleLastEventAt = args.occurredAt;
             }
+            this.ensureLegacy(args.userId);
             const existing = args.subscriptionId
                 ? this.entitlements.find(
                     (e) => e.paddleSubscriptionId === args.subscriptionId)
@@ -219,6 +254,7 @@ class FakeStore implements PaymentStore {
                 }
             } else {
                 this.entitlements.push({
+                    id: `ent_${++this.entSeq}`,
                     userId: args.userId,
                     source: args.subscriptionId
                         ? "paddle_subscription" : "paddle_one_time",
@@ -230,6 +266,12 @@ class FakeStore implements PaymentStore {
                     lastEventAt: args.occurredAt,
                 });
             }
+            const grantEnt = existing ?? this.entitlements[
+                this.entitlements.length - 1];
+            const grantEv = this.events.find(
+                (e) => e.eventKey === args.event.eventKey,
+            )!;
+            grantEv.entitlementId = grantEnt.id;
             this.recompute(args.userId);
             let appliedCount = 0;
             for (const p of this.pending.filter(
@@ -281,7 +323,9 @@ class FakeStore implements PaymentStore {
                 if (args.periodEndsAt) existing.currentPeriodEndsAt = args.periodEndsAt;
                 existing.lastEventAt = args.occurredAt;
             } else if (args.plan) {
+                this.ensureLegacy(args.userId);
                 this.entitlements.push({
+                    id: `ent_${++this.entSeq}`,
                     userId: args.userId, source: "paddle_subscription",
                     plan: args.plan, tier: PLANS[args.plan].tier,
                     paddleSubscriptionId: args.subscriptionId,
@@ -1001,5 +1045,180 @@ describe("customer portal", () => {
         expect(await createPortalSession(
             { ...deps.config, apiKey: "" }, "ctm_1", [],
         )).toBeNull();
+    });
+});
+
+// ─── Legacy tier preservation ────────────────────────────────────────────────
+
+describe("legacy tier preservation", () => {
+    it("legacy Pro + new Lite keeps effective Pro", async () => {
+        const user = store.addUser({ id: "u1", tier: "pro" });
+        await buySubscription("u1", "lite", "txn_lite", "sub_lite");
+        expect(user.tier).toBe("pro");
+        expect(store.entitlements.filter((e) => e.source === "legacy"))
+            .toHaveLength(1);
+        expect(user.credits).toBe(120);
+    });
+
+    it("legacy Lifetime + new Pro keeps effective Lifetime", async () => {
+        const user = store.addUser({ id: "u1", tier: "lifetime" });
+        await buySubscription("u1", "pro", "txn_pro", "sub_pro");
+        expect(user.tier).toBe("lifetime");
+    });
+
+    it("legacy Lite + new Lifetime becomes Lifetime, legacy row kept", async () => {
+        const user = store.addUser({ id: "u1", tier: "lite" });
+        await buyLifetime("u1");
+        expect(user.tier).toBe("lifetime");
+        expect(store.entitlements.some(
+            (e) => e.source === "legacy" && e.tier === "lite",
+        )).toBe(true);
+    });
+
+    it("legacy survives Paddle subscription cancel and refund", async () => {
+        const user = store.addUser({ id: "u1", tier: "pro" });
+        await buySubscription("u1", "lite", "txn_lite", "sub_lite");
+        await adjustment({
+            id: "adj_lite", action: "refund", txn: "txn_lite", amount: "500",
+        });
+        expect(user.tier).toBe("pro");
+        const legacy = store.entitlements.find((e) => e.source === "legacy")!;
+        expect(legacy.status).toBe("active");
+        expect(legacy.creditsRevoked).toBe(0);
+    });
+
+    it("free user gets no legacy row; concurrent first purchases make one", async () => {
+        const free = store.addUser({ id: "u_free" });
+        await buySubscription("u_free", "lite", "txn_f", "sub_f");
+        expect(store.entitlements.filter(
+            (e) => e.userId === "u_free" && e.source === "legacy",
+        )).toHaveLength(0);
+        expect(free.tier).toBe("lite");
+
+        store.addUser({ id: "u2", tier: "pro" });
+        const [i1, i2] = [await intentFor("u2", "lite"), await intentFor("u2", "lite")];
+        await Promise.all([
+            deliver({ event_type: "transaction.completed",
+                data: txnData({ plan: "lite", txn: "txn_a", sub: "sub_a", intent: i1, customer: "ctm_2" }) }),
+            deliver({ event_type: "transaction.completed",
+                data: txnData({ plan: "lite", txn: "txn_b", sub: "sub_b", intent: i2, customer: "ctm_2" }) }),
+        ]);
+        expect(store.entitlements.filter(
+            (e) => e.userId === "u2" && e.source === "legacy",
+        )).toHaveLength(1);
+        expect(store.users.get("u2")!.tier).toBe("pro");
+    });
+});
+
+// ─── Unknown subscription status ─────────────────────────────────────────────
+
+describe("unknown subscription status", () => {
+    it("unknown status on new subscription grants nothing, records review", async () => {
+        const user = store.addUser({ id: "u1", paddleCustomerId: "ctm_1" });
+        const res = await subscriptionEvent({
+            type: "subscription.created", status: "some_future_status",
+            occurred: "2026-12-23T11:00:00Z",
+        });
+        expect(res.body.manualReview).toBe(true);
+        expect(user.tier).toBe("free");
+        expect(store.entitlements).toHaveLength(0);
+        expect(store.events.some(
+            (e) => e.status === "manual_review_unknown_status",
+        )).toBe(true);
+    });
+
+    it("unknown status preserves existing active entitlement and tier", async () => {
+        const user = store.addUser({ id: "u1" });
+        await buySubscription("u1");
+        const res = await subscriptionEvent({
+            type: "subscription.updated", status: "mystery",
+            occurred: "2026-12-24T11:00:00Z",
+        });
+        expect(res.body.manualReview).toBe(true);
+        expect(user.tier).toBe("pro");
+        expect(store.entitlements[0].status).toBe("active");
+    });
+
+    it("known statuses still sync: trialing, past_due, paused, canceled", async () => {
+        const user = store.addUser({ id: "u1" });
+        await buySubscription("u1");
+        await subscriptionEvent({
+            type: "subscription.updated", status: "trialing",
+            occurred: "2026-12-24T11:00:00Z",
+        });
+        expect(store.entitlements[0].status).toBe("active");
+        await subscriptionEvent({
+            type: "subscription.paused", status: "paused",
+            occurred: "2026-12-25T11:00:00Z",
+        });
+        expect(user.tier).toBe("free");
+        await subscriptionEvent({
+            type: "subscription.updated", status: "active",
+            occurred: "2026-12-26T11:00:00Z",
+            periodEnds: "2027-01-23T11:00:00Z",
+            scheduledCancel: "2027-01-23T11:00:00Z",
+        });
+        expect(store.entitlements[0].status).toBe("canceled_pending");
+        expect(user.tier).toBe("pro");
+    });
+});
+
+// ─── Deterministic refund association ────────────────────────────────────────
+
+describe("deterministic refund association", () => {
+    it("two same-plan subscriptions: older renewal refund hits only its sub", async () => {
+        const user = store.addUser({ id: "u1" });
+        await buySubscription("u1", "pro", "txn_a1", "sub_a");
+        await buySubscription("u1", "pro", "txn_b1", "sub_b");
+        // Renewal of A, then another renewal of A (older txn no longer the
+        // entitlement's latest transaction id).
+        await deliver({ event_type: "transaction.completed",
+            occurred_at: "2027-01-23T11:00:00Z",
+            data: txnData({ plan: "pro", txn: "txn_a2", sub: "sub_a" }) });
+        await deliver({ event_type: "transaction.completed",
+            occurred_at: "2027-02-23T11:00:00Z",
+            data: txnData({ plan: "pro", txn: "txn_a3", sub: "sub_a" }) });
+        expect(user.credits).toBe(2020);
+        const res = await adjustment({
+            id: "adj_a2", action: "refund", txn: "txn_a2", amount: "1500",
+            occurred: "2027-03-01T11:00:00Z",
+        });
+        expect(res.body.manualReview).toBe(false);
+        expect(user.credits).toBe(1520);
+        const entA = store.entitlements.find(
+            (e) => e.paddleSubscriptionId === "sub_a")!;
+        const entB = store.entitlements.find(
+            (e) => e.paddleSubscriptionId === "sub_b")!;
+        expect(entA.creditsRevoked).toBe(500);
+        expect(entB.creditsRevoked).toBe(0);
+        expect(user.tier).toBe("pro");
+    });
+
+    it("unresolvable original purchase parks manual review, deducts nothing", async () => {
+        const user = store.addUser({ id: "u1" });
+        await buySubscription("u1", "pro", "txn_a1", "sub_a");
+        await buySubscription("u1", "pro", "txn_b1", "sub_b");
+        // Simulate a pre-linkage grant row: no entitlement_id, and its
+        // transaction id matches no entitlement's latest transaction.
+        store.events.push({
+            provider: "paddle", eventKey: "txn:txn_orphan",
+            eventType: "transaction.completed", userId: "u1", plan: "pro",
+            amount: 1500, currency: "USD", status: "grant", testMode: true,
+            paddleTransactionId: "txn_orphan", entitlementId: null,
+            occurredAt: "2026-12-23T11:00:00Z",
+        });
+        const before = user.credits;
+        const res = await adjustment({
+            id: "adj_orphan", action: "refund", txn: "txn_orphan",
+            amount: "1500",
+        });
+        expect(res.body.manualReview).toBe(true);
+        expect(user.credits).toBe(before);
+        expect(store.pending.some(
+            (p) => p.adjustmentId === "adj_orphan" &&
+                p.status === "manual_review",
+        )).toBe(true);
+        expect(store.entitlements.every((e) => e.creditsRevoked === 0))
+            .toBe(true);
     });
 });

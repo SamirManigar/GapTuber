@@ -288,6 +288,20 @@ async function handleSubscriptionEvent(
         ? str(d.scheduled_change?.effective_at)
         : null;
 
+    // Unknown statuses must never grant or corrupt access: record for
+    // manual review, ack, change nothing. No default-to-active fallback.
+    const KNOWN = ["active", "trialing", "past_due", "paused", "canceled"];
+    if (!KNOWN.includes(rawStatus)) {
+        await deps.store.recordEvent(eventRecord(deps, event, {
+            status: "manual_review_unknown_status", userId: user.id,
+            plan: plan?.key ?? null,
+        }));
+        return {
+            status: 200,
+            body: { received: true, applied: false, manualReview: true },
+        };
+    }
+
     let status: EntitlementStatus;
     if (rawStatus === "active" || rawStatus === "trialing") {
         status = scheduledCancel ? "canceled_pending" : "active";
@@ -298,8 +312,7 @@ async function handleSubscriptionEvent(
             : false;
         status = stillEntitled ? "canceled_pending" : "expired";
     } else if (rawStatus === "paused") status = "paused";
-    else if (rawStatus === "past_due") status = "past_due";
-    else status = "active";
+    else status = "past_due"; // only remaining known status
 
     const result = await deps.store.syncSubscription({
         event: eventRecord(deps, event, {

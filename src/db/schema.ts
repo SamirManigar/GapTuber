@@ -1,4 +1,5 @@
 import { pgTable, uuid, text, timestamp, jsonb, index, integer, real, uniqueIndex, unique, bigint, varchar, boolean } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 
 export const users = pgTable("users", {
     id: uuid("id").defaultRandom().primaryKey(),
@@ -418,6 +419,10 @@ export const paymentEvents = pgTable("payment_events", {
     status: text("status").notNull(),
     testMode: boolean("test_mode").notNull().default(false),
     paddleTransactionId: text("paddle_transaction_id"),
+    // Deterministic grant -> entitlement linkage for refund association.
+    // Set on every grant row; adjustments resolve through it, never by
+    // searching user+plan (ambiguous with multiple same-plan subs).
+    entitlementId: uuid("entitlement_id"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
@@ -425,6 +430,7 @@ export const paymentEvents = pgTable("payment_events", {
     index("payment_events_user_idx").on(table.userId),
     index("payment_events_created_idx").on(table.createdAt),
     index("payment_events_paddle_txn_idx").on(table.paddleTransactionId),
+    index("payment_events_entitlement_idx").on(table.entitlementId),
 ]);
 
 export type PaymentEvent = typeof paymentEvents.$inferSelect;
@@ -454,8 +460,9 @@ export type CheckoutIntent = typeof checkoutIntents.$inferSelect;
 // ─── Purchase-specific entitlements ─────────────────────────────────────────
 // One row per subscription or one-time purchase. users.tier is a cache of
 // the recomputed effective tier across active entitlements, so refunding
-// one purchase never revokes unrelated access. Legacy tiers with no
-// entitlement rows are grandfathered (never recomputed away).
+// one purchase never revokes unrelated access. A pre-Paddle non-free
+// tier is preserved as an explicit source='legacy' entitlement row on
+// first Paddle purchase, until an owner-approved transition policy.
 export const entitlements = pgTable("entitlements", {
     id: uuid("id").defaultRandom().primaryKey(),
     userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
@@ -474,6 +481,9 @@ export const entitlements = pgTable("entitlements", {
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
     uniqueIndex("entitlements_subscription_unique").on(table.paddleSubscriptionId),
+    // At most one preserved legacy entitlement per user.
+    uniqueIndex("entitlements_legacy_user_unique").on(table.userId)
+        .where(sql`source = 'legacy'`),
     uniqueIndex("entitlements_transaction_unique").on(table.paddleTransactionId),
     index("entitlements_user_idx").on(table.userId),
 ]);

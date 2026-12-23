@@ -31,6 +31,7 @@ async function claimEvent(tx: Tx, event: PaymentEventRecord): Promise<boolean> {
         status: event.status,
         testMode: event.testMode,
         paddleTransactionId: event.paddleTransactionId ?? null,
+        entitlementId: event.entitlementId ?? null,
         occurredAt: event.occurredAt ? new Date(event.occurredAt) : null,
     }).onConflictDoNothing({
         target: [paymentEvents.provider, paymentEvents.eventKey],
@@ -53,20 +54,53 @@ async function recomputeTier(tx: Tx, userId: string): Promise<void> {
     await tx.update(users).set({ tier: effective }).where(eq(users.id, userId));
 }
 
-async function findEntitlementForGrant(
-    tx: Tx, userId: string, plan: PlanKey, transactionId: string,
+/**
+ * Preserve a pre-Paddle non-free tier as an explicit legacy entitlement.
+ * Called inside the transaction that creates the user's FIRST entitlement
+ * row (caller holds the user row lock): if users.tier is a paid plan and
+ * the user has no entitlement rows yet, snapshot that tier as
+ * source='legacy', active, no Paddle ids, 0 credits. It is never mutated
+ * by Paddle events and survives until an owner-approved customer
+ * transition policy removes it. Idempotent via the partial unique index
+ * entitlements_legacy_user_unique + onConflictDoNothing.
+ */
+async function ensureLegacyEntitlement(
+    tx: Tx, user: { id: string; tier: string },
+): Promise<void> {
+    if (!isPlanKey(user.tier)) return; // free / unknown: nothing to preserve
+    const existing = await tx.select({ id: entitlements.id }).from(entitlements)
+        .where(eq(entitlements.userId, user.id)).limit(1);
+    if (existing.length > 0) return; // not first purchase; tier already tracked
+    await tx.insert(entitlements).values({
+        userId: user.id, source: "legacy",
+        plan: user.tier, tier: user.tier, status: "active",
+        creditsGranted: 0, creditsRevoked: 0,
+    }).onConflictDoNothing();
+}
+
+/**
+ * Deterministically resolve the entitlement an adjustment belongs to:
+ * grant payment_event (by paddle_transaction_id) -> its entitlement_id.
+ * Exact transaction-id match on the entitlement is the only fallback
+ * (pre-linkage rows). Anything else is ambiguous: return "manual_review"
+ * rather than picking an arbitrary same-plan subscription.
+ */
+async function resolveAdjustmentEntitlement(
+    tx: Tx, grant: { userId: string; entitlementId: string | null },
+    transactionId: string,
 ) {
+    if (grant.entitlementId) {
+        const rows = await tx.select().from(entitlements)
+            .where(eq(entitlements.id, grant.entitlementId))
+            .limit(1).for("update");
+        const ent = rows[0];
+        return ent && ent.userId === grant.userId ? ent : "manual_review" as const;
+    }
     const byTxn = await tx.select().from(entitlements)
         .where(eq(entitlements.paddleTransactionId, transactionId))
-        .limit(1).for("update");
-    if (byTxn[0]) return byTxn[0];
-    const byPlan = await tx.select().from(entitlements)
-        .where(and(
-            eq(entitlements.userId, userId),
-            eq(entitlements.plan, plan),
-            eq(entitlements.source, "paddle_subscription"),
-        )).limit(1).for("update");
-    return byPlan[0] ?? null;
+        .for("update");
+    if (byTxn.length === 1 && byTxn[0].userId === grant.userId) return byTxn[0];
+    return "manual_review" as const;
 }
 
 /**
@@ -85,9 +119,24 @@ async function applyAdjustmentInTx(
     const grant = rows.find((r) => r.status === "grant" && r.userId && r.plan);
     if (!grant || !grant.userId || !isPlanKey(grant.plan)) return null;
     const plan = PLANS[grant.plan];
-    const entitlement = await findEntitlementForGrant(
-        tx, grant.userId, grant.plan, args.transactionId,
+    const resolved = await resolveAdjustmentEntitlement(
+        tx, { userId: grant.userId, entitlementId: grant.entitlementId },
+        args.transactionId,
     );
+    if (resolved === "manual_review") {
+        // Grant exists but its purchase cannot be uniquely identified:
+        // park for manual review, deduct nothing, ack.
+        await tx.insert(pendingAdjustments).values({
+            adjustmentId: args.adjustmentId,
+            transactionId: args.transactionId,
+            action: args.action,
+            amount: args.amount, currency: args.currency,
+            occurredAt: new Date(args.occurredAt),
+            status: "manual_review",
+        }).onConflictDoNothing({ target: pendingAdjustments.adjustmentId });
+        return { creditsDelta: 0, manualReview: true };
+    }
+    const entitlement = resolved;
 
     const money = (statuses: string[]) => rows
         .filter((r) => statuses.includes(r.status))
@@ -276,6 +325,10 @@ export const drizzlePaymentStore: PaymentStore = {
                 userId: args.userId, amount: args.credits, action: args.action,
             });
 
+            // Preserve any pre-Paddle paid tier before the first
+            // entitlement row makes recompute authoritative.
+            await ensureLegacyEntitlement(tx, user);
+
             // Upsert purchase-specific entitlement.
             const existing = args.subscriptionId
                 ? (await tx.select().from(entitlements)
@@ -284,7 +337,9 @@ export const drizzlePaymentStore: PaymentStore = {
                 : (await tx.select().from(entitlements)
                     .where(eq(entitlements.paddleTransactionId, args.transactionId))
                     .limit(1).for("update"))[0];
+            let entitlementId: string;
             if (existing) {
+                entitlementId = existing.id;
                 const staleEnt = existing.lastEventAt !== null &&
                     existing.lastEventAt.getTime() > occurred.getTime();
                 await tx.update(entitlements).set({
@@ -301,7 +356,7 @@ export const drizzlePaymentStore: PaymentStore = {
                     updatedAt: new Date(),
                 }).where(eq(entitlements.id, existing.id));
             } else {
-                await tx.insert(entitlements).values({
+                const inserted = await tx.insert(entitlements).values({
                     userId: args.userId,
                     source: args.subscriptionId
                         ? "paddle_subscription" : "paddle_one_time",
@@ -313,8 +368,14 @@ export const drizzlePaymentStore: PaymentStore = {
                         ? new Date(args.periodEndsAt) : null,
                     creditsGranted: args.credits,
                     lastEventAt: occurred,
-                });
+                }).returning({ id: entitlements.id });
+                entitlementId = inserted[0].id;
             }
+            // Deterministic grant -> entitlement linkage for adjustments.
+            await tx.update(paymentEvents).set({ entitlementId }).where(and(
+                eq(paymentEvents.provider, args.event.provider),
+                eq(paymentEvents.eventKey, args.event.eventKey),
+            ));
             await recomputeTier(tx, args.userId);
 
             // Drain adjustments that arrived before this grant.
@@ -367,6 +428,11 @@ export const drizzlePaymentStore: PaymentStore = {
             if (existing?.lastEventAt &&
                 existing.lastEventAt.getTime() > occurred.getTime()) {
                 return { applied: false, duplicate: false, stale: true };
+            }
+            const userRowsEarly = await tx.select().from(users)
+                .where(eq(users.id, args.userId)).limit(1).for("update");
+            if (!existing && args.plan && userRowsEarly[0]) {
+                await ensureLegacyEntitlement(tx, userRowsEarly[0]);
             }
             if (existing) {
                 await tx.update(entitlements).set({

@@ -43,6 +43,13 @@
       "when": 1798038530622,
       "tag": "0005_sloppy_landau",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798039544680,
+      "tag": "0006_volatile_shard",
+      "breakpoints": true
     }
   ]
 }
