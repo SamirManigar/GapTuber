@@ -13,6 +13,7 @@ import {
     createHttpResearchClient, createInProcessResearchClient,
 } from "./client";
 import { ResearchError } from "./types";
+import { youtubeOwnerEvidenceMetadata } from "./adapters";
 
 const ENDPOINT = "http://localhost/api/mcp/research";
 
@@ -106,7 +107,7 @@ describe("MCP protocol over the handler", () => {
         expect(notif.status).toBe(202);
     });
 
-    it("tools/list exposes the 14 versioned tools with JSON schemas", async () => {
+    it("tools/list exposes the 17 versioned tools with JSON schemas", async () => {
         const token = await mintWrite();
         const { body } = await call(token, "tools/list");
         const tools = body.result.tools as any[];
@@ -118,7 +119,22 @@ describe("MCP protocol over the handler", () => {
             expect(tool.inputSchema.type).toBe("object");
         }
         const start = tools.find((t) => t.name === "research_start");
-        expect(start.inputSchema.required).toContain("goal");
+        expect(start.inputSchema.required).toContain("language");
+        expect(start.inputSchema.properties.contentMode.enum)
+            .toEqual(["shorts", "long_form", "both"]);
+        expect(tools).toHaveLength(17);
+        expect(tools.map((t) => t.name))
+            .toContain("research_set_content_mode");
+        expect(tools.map((t) => t.name)).toContain(
+            "research_sync_owner_channel",
+        );
+        expect(tools.map((t) => t.name)).toContain(
+            "research_add_external_evidence",
+        );
+        const external = tools.find(
+            (t) => t.name === "research_add_external_evidence",
+        );
+        expect(external.inputSchema.required).toEqual(["runId", "url"]);
         const status = tools.find((t) => t.name === "research_get_status");
         expect(status.annotations.readOnlyHint).toBe(true);
     });
@@ -302,6 +318,10 @@ describe("tenant isolation + scopes via MCP", () => {
                 runId, kind: "csv", pageType: "search",
                 csvText: "Keyword,Volume\nx,1",
             }],
+            ["research_sync_owner_channel", { runId }],
+            ["research_add_external_evidence", {
+                runId, url: "https://example.com/x",
+            }],
         ] as const) {
             const result = await callTool(readToken, name, args);
             expect(result.isError).toBe(true);
@@ -434,5 +454,213 @@ describe("typed client", () => {
         });
         await expect(client.getStatus({ runId: "x" }))
             .rejects.toMatchObject({ code: "forbidden" });
+    });
+});
+
+describe("MCP contentMode", () => {
+    it("research_start with ambiguous intake clarifies; research_set_content_mode answers", async () => {
+        const token = await mintWrite();
+        const started = await callTool(token, "research_start", {
+            intake: "/research roman history",
+            language: "en", regions: ["IN"], audience: "beginners",
+        });
+        expect(started.structuredContent.contentMode).toBeNull();
+        expect(started.structuredContent.needsClarification).toBe(true);
+        expect(started.structuredContent.clarificationQuestion).toBe(
+            "Should this research focus on Shorts, long-form videos, or both?",
+        );
+        const runId = started.structuredContent.runId as string;
+
+        const answered = await callTool(token, "research_set_content_mode", {
+            runId, contentMode: "both",
+        });
+        expect(answered.structuredContent.contentMode).toBe("both");
+        expect(answered.structuredContent.needsClarification).toBe(false);
+
+        const status = await callTool(token, "research_get_status", { runId });
+        expect(status.structuredContent.contentMode).toBe("both");
+        expect(status.structuredContent.needsClarification).toBe(false);
+    });
+
+    it("shortcut intake sets contentMode without clarification", async () => {
+        const token = await mintWrite();
+        const started = await callTool(token, "research_start", {
+            intake: "/research longform roman history",
+            language: "en", regions: [], audience: "beginners",
+        });
+        expect(started.structuredContent.contentMode).toBe("long_form");
+        expect(started.structuredContent.needsClarification).toBe(false);
+        expect(started.structuredContent.run.goal).toBe("roman history");
+    });
+
+    it("typed client exposes setContentMode in-process", async () => {
+        const client = createInProcessResearchClient(service, {
+            userId: "user-a", scopes: ["research:read", "research:write"],
+        });
+        const started = await client.start({
+            goal: "roman history", language: "en", regions: [],
+            audience: "beginners",
+        });
+        expect(started.needsClarification).toBe(true);
+        const answered = await client.setContentMode({
+            runId: started.runId, contentMode: "shorts",
+        });
+        expect(answered.contentMode).toBe("shorts");
+    });
+});
+
+describe("wired adapter tools (mocked adapters)", () => {
+    const fetchedAt = "2026-12-23T12:00:00.000Z";
+
+    /** Rebuild service+handler with mocked youtube_owner/external_web. */
+    function wireMockedService(ownerFails = false) {
+        const store = createMemoryResearchStore();
+        store.seedChannel("chan-1", "user-a", "UC-alice");
+        const ownerCalls: string[] = [];
+        const externalCalls: string[] = [];
+        service = createResearchService(store, {
+            youtubeOwnerAdapter: {
+                async fetchOwnChannelEvidence({ channelId }) {
+                    ownerCalls.push(channelId);
+                    if (ownerFails) {
+                        throw new ResearchError(
+                            "forbidden",
+                            "No usable YouTube credential for this channel (NO_TOKEN).",
+                        );
+                    }
+                    return {
+                        capability: "credential_required",
+                        fields: {
+                            channel: {
+                                youtubeChannelId: "UC-alice",
+                                subscriberCount: 1200,
+                            },
+                            videos: [], analytics: null,
+                        },
+                        metadata: youtubeOwnerEvidenceMetadata(fetchedAt),
+                        warnings: [],
+                    };
+                },
+            },
+            externalWebFetcher: async (url) => {
+                externalCalls.push(url);
+                return {
+                    capability: "working",
+                    url, finalUrl: url, status: 200,
+                    contentType: "text/html", title: "An article",
+                    excerpt: "Article excerpt.", bytesRead: 1024,
+                    truncated: false, redirects: 0, fetchedAt,
+                    provenance: {
+                        method: "user_supplied_url_fetch", fetchedAt,
+                    },
+                };
+            },
+        });
+        handler = createResearchMcpHandler({
+            service,
+            verifyToken: (raw) => tokenAuth.verify(raw),
+            getSessionUser: async () => sessionUser,
+        });
+        return { ownerCalls, externalCalls };
+    }
+
+    it("research_sync_owner_channel + research_add_external_evidence round-trip via MCP", async () => {
+        const { ownerCalls, externalCalls } = wireMockedService();
+        const token = await mintWrite();
+        const started = await callTool(token, "research_start", {
+            ...startArgs, channelId: "chan-1",
+        });
+        const runId = started.structuredContent.runId as string;
+
+        const synced = await callTool(
+            token, "research_sync_owner_channel", { runId },
+        );
+        expect(synced.isError).toBeUndefined();
+        expect(ownerCalls).toEqual(["chan-1"]);
+        expect(synced.structuredContent.evidence.sourceType)
+            .toBe("youtube_owner");
+        expect(synced.structuredContent.expiresAt)
+            .toBe("2027-01-22T12:00:00.000Z");
+
+        const external = await callTool(
+            token, "research_add_external_evidence",
+            { runId, url: "https://example.com/article" },
+        );
+        expect(external.isError).toBeUndefined();
+        expect(externalCalls).toEqual(["https://example.com/article"]);
+        expect(external.structuredContent.evidence.sourceType)
+            .toBe("external_web");
+        expect(external.structuredContent.title).toBe("An article");
+
+        const status = await callTool(
+            token, "research_get_status", { runId },
+        );
+        expect(status.structuredContent.counts.evidence).toBe(2);
+
+        // Other tenant: identical not_found, adapters never called.
+        const tokenB = await mintWrite("user-b");
+        for (const [name, args] of [
+            ["research_sync_owner_channel", { runId }],
+            ["research_add_external_evidence", {
+                runId, url: "https://example.com/other",
+            }],
+        ] as const) {
+            const result = await callTool(tokenB, name, args);
+            expect(result.isError).toBe(true);
+            expect(result.structuredContent.error.code).toBe("not_found");
+        }
+        expect(ownerCalls).toHaveLength(1);
+        expect(externalCalls).toHaveLength(1);
+    });
+
+    it("forbidden owner sync surfaces as tool error + run blocker", async () => {
+        wireMockedService(true);
+        const token = await mintWrite();
+        const started = await callTool(token, "research_start", {
+            ...startArgs, channelId: "chan-1",
+        });
+        const runId = started.structuredContent.runId as string;
+        const synced = await callTool(
+            token, "research_sync_owner_channel", { runId },
+        );
+        expect(synced.isError).toBe(true);
+        expect(synced.structuredContent.error.code).toBe("forbidden");
+        expect(synced.structuredContent.error.message)
+            .toMatch(/NO_TOKEN/);
+        const status = await callTool(
+            token, "research_get_status", { runId },
+        );
+        expect(status.structuredContent.blockers.join(" "))
+            .toContain("OWNER_CHANNEL_SYNC_FAILED:");
+        expect(status.structuredContent.counts.evidence).toBe(0);
+    });
+
+    it("typed client exposes both methods in-process and over HTTP", async () => {
+        const { ownerCalls, externalCalls } = wireMockedService();
+        const token = await mintWrite();
+        const inProcess = createInProcessResearchClient(service, {
+            userId: "user-a", scopes: ["research:read", "research:write"],
+        });
+        const { runId } = await inProcess.start({
+            ...startArgs, channelId: "chan-1",
+        });
+        const synced = await inProcess.syncOwnerChannel({ runId });
+        expect(synced.evidence.sourceType).toBe("youtube_owner");
+
+        const http = createHttpResearchClient({
+            endpoint: ENDPOINT,
+            token,
+            fetchFn: async (input, init) => handler(
+                new Request(input as string, init),
+            ),
+        });
+        const external = await http.addExternalEvidence({
+            runId, url: "https://example.com/via-http",
+        });
+        expect(external.evidence.sourceType).toBe("external_web");
+        const syncedHttp = await http.syncOwnerChannel({ runId });
+        expect(syncedHttp.channelId).toBe("chan-1");
+        expect(ownerCalls).toEqual(["chan-1", "chan-1"]);
+        expect(externalCalls).toEqual(["https://example.com/via-http"]);
     });
 });

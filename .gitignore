@@ -49,3 +49,6 @@ ts-errors.txt
 # one-time utility scripts — keep out of repo
 crop.js
 fix_logo.js
+
+# research screenshot uploads (local-disk default; never commit evidence)
+/.data/

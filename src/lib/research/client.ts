@@ -17,9 +17,12 @@ type Output<K extends keyof Service> = ReturnType<Service[K]>;
 
 export interface ResearchClient {
     start(input: Input<"start">): Output<"start">;
+    setContentMode(input: Input<"setContentMode">): Output<"setContentMode">;
     getStatus(input: Input<"getStatus">): Output<"getStatus">;
     nicheTree(input: Input<"nicheTree">): Output<"nicheTree">;
     importVidiqEvidence(input: Input<"importVidiqEvidence">): Output<"importVidiqEvidence">;
+    syncOwnerChannel(input: Input<"syncOwnerChannel">): Output<"syncOwnerChannel">;
+    addExternalEvidence(input: Input<"addExternalEvidence">): Output<"addExternalEvidence">;
     addCompetitor(input: Input<"addCompetitor">): Output<"addCompetitor">;
     samplePlan(input: Input<"samplePlan">): Output<"samplePlan">;
     addVideoEvidence(input: Input<"addVideoEvidence">): Output<"addVideoEvidence">;
@@ -35,9 +38,12 @@ export interface ResearchClient {
 /** Client method → MCP tool name (1:1 with the service). */
 export const RESEARCH_CLIENT_TOOL_NAMES: Record<keyof ResearchClient, string> = {
     start: "research_start",
+    setContentMode: "research_set_content_mode",
     getStatus: "research_get_status",
     nicheTree: "research_niche_tree",
     importVidiqEvidence: "research_import_vidiq_evidence",
+    syncOwnerChannel: "research_sync_owner_channel",
+    addExternalEvidence: "research_add_external_evidence",
     addCompetitor: "research_add_competitor",
     samplePlan: "research_sample_plan",
     addVideoEvidence: "research_add_video_evidence",
@@ -55,9 +61,12 @@ export function createInProcessResearchClient(
 ): ResearchClient {
     return {
         start: (input) => service.start(ctx, input),
+        setContentMode: (input) => service.setContentMode(ctx, input),
         getStatus: (input) => service.getStatus(ctx, input),
         nicheTree: (input) => service.nicheTree(ctx, input),
         importVidiqEvidence: (input) => service.importVidiqEvidence(ctx, input),
+        syncOwnerChannel: (input) => service.syncOwnerChannel(ctx, input),
+        addExternalEvidence: (input) => service.addExternalEvidence(ctx, input),
         addCompetitor: (input) => service.addCompetitor(ctx, input),
         samplePlan: (input) => service.samplePlan(ctx, input),
         addVideoEvidence: (input) => service.addVideoEvidence(ctx, input),
@@ -203,9 +212,12 @@ export function createHttpResearchClient(
 
     return {
         start: bind("start"),
+        setContentMode: bind("setContentMode"),
         getStatus: bind("getStatus"),
         nicheTree: bind("nicheTree"),
         importVidiqEvidence: bind("importVidiqEvidence"),
+        syncOwnerChannel: bind("syncOwnerChannel"),
+        addExternalEvidence: bind("addExternalEvidence"),
         addCompetitor: bind("addCompetitor"),
         samplePlan: bind("samplePlan"),
         addVideoEvidence: bind("addVideoEvidence"),

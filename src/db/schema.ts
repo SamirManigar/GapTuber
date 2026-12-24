@@ -529,6 +529,11 @@ export const researchRuns = pgTable("research_runs", {
     regions: jsonb("regions").$type<string[]>().notNull().default([]),
     audience: text("audience").notNull(),
     format: text("format").notNull(),
+    // shorts | long_form | both — explicit per run, never a silent default.
+    // Null while clarification_needed: the run waits for the user's answer
+    // to "Should this research focus on Shorts, long-form videos, or both?"
+    contentMode: text("content_mode"),
+    clarificationNeeded: boolean("clarification_needed").notNull().default(false),
     // intake | niche | sample_plan | evidence | analysis | plan | report | production
     phase: text("phase").notNull().default("intake"),
     // active | paused | cancelled | completed
@@ -615,6 +620,10 @@ export const videoSamples = pgTable("video_samples", {
     reference: text("reference").notNull(),
     title: text("title"),
     format: text("format"),
+    // shorts | long_form | unknown — classified from duration/import
+    // fields only; unknown stays unknown, never inferred from the run mode.
+    formatClass: text("format_class").notNull().default("unknown"),
+    durationSeconds: integer("duration_seconds"),
     // metadata_only | screenshot_only | notes_only | transcript_supplied
     // Never "watched" unless authorized content was actually reviewed.
     reviewLevel: text("review_level").notNull().default("metadata_only"),

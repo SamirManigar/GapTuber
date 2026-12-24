@@ -44,6 +44,31 @@ export type ResearchPhase = (typeof RESEARCH_PHASES)[number];
 
 export type ResearchRunStatus = "active" | "paused" | "cancelled" | "completed";
 
+/**
+ * Per-run content-format focus. Explicit on every run — never a silent
+ * default and never an account-wide setting. null = not chosen yet; the
+ * run sits in clarification state (clarificationNeeded) until answered
+ * via research_set_content_mode.
+ */
+export const CONTENT_MODES = ["shorts", "long_form", "both"] as const;
+export type ContentMode = (typeof CONTENT_MODES)[number];
+
+/** Classification of one sampled video. "unknown" is honest, not a guess. */
+export type VideoFormatClass = "shorts" | "long_form" | "unknown";
+
+/** The one clarification question, verbatim, used everywhere. */
+export const CONTENT_MODE_QUESTION =
+    "Should this research focus on Shorts, long-form videos, or both?";
+
+export function isContentMode(value: unknown): value is ContentMode {
+    return value === "shorts" || value === "long_form" || value === "both";
+}
+
+export function contentModeLabel(mode: ContentMode): string {
+    return mode === "shorts" ? "Shorts"
+        : mode === "long_form" ? "Long-form" : "Both";
+}
+
 export type EvidenceSourceType =
     | "youtube_owner"
     | "vidiq_manual_import"
@@ -67,6 +92,10 @@ export interface ResearchRunRecord {
     regions: string[];
     audience: string;
     format: string;
+    /** Explicit per-run format focus; null while clarification is pending. */
+    contentMode: ContentMode | null;
+    /** True until contentMode is answered; mutations are blocked meanwhile. */
+    clarificationNeeded: boolean;
     phase: ResearchPhase;
     status: ResearchRunStatus;
     progress: number;
@@ -132,6 +161,10 @@ export interface VideoSampleRecord {
     reference: string;
     title: string | null;
     format: string | null;
+    /** shorts | long_form | unknown — from duration/import fields only. */
+    formatClass: VideoFormatClass;
+    /** Observed duration in seconds when the source reported one. */
+    durationSeconds: number | null;
     reviewLevel: ReviewLevel;
     fields: Record<string, unknown>;
     notes: string | null;
@@ -236,4 +269,150 @@ export function advancePhase(
     return RESEARCH_PHASES.indexOf(target) > RESEARCH_PHASES.indexOf(current)
         ? target
         : current;
+}
+
+// ─── Content-mode intake parsing ────────────────────────────────────────────
+
+const SHORTS_SIGNAL =
+    /\bshorts?\b|\bshort[-\s]?form\b|\bvertical\s+videos?\b/i;
+const LONG_FORM_SIGNAL =
+    /\blong[-\s]?form\b|\blongform\b|\blong\s+videos?\b|\bfull[-\s]?length\b/i;
+const BOTH_SIGNAL =
+    /\bboth\s+(formats?|shorts|long[-\s]?form)\b|\bshorts?\s*(?:and|\+|&|\/)\s*long[-\s]?form\b|\blong[-\s]?form\s*(?:and|\+|&|\/)\s*shorts?\b|\bshorts?\s*(?:and|\+|&)\s*long\s+videos?\b/i;
+
+/**
+ * Detect an explicit format focus in natural language. Returns null when
+ * the text does not say — callers must then ask CONTENT_MODE_QUESTION
+ * rather than defaulting. Mentioning both formats counts as "both".
+ */
+export function detectContentMode(text: string): ContentMode | null {
+    if (!text) return null;
+    if (BOTH_SIGNAL.test(text)) return "both";
+    const shorts = SHORTS_SIGNAL.test(text);
+    const longForm = LONG_FORM_SIGNAL.test(text);
+    if (shorts && longForm) return "both";
+    if (shorts) return "shorts";
+    if (longForm) return "long_form";
+    return null;
+}
+
+export interface ResearchIntakeParse {
+    /** Explicit/detected mode, or null when clarification is required. */
+    contentMode: ContentMode | null;
+    /** Topic/brief with any /research shortcut prefix stripped. */
+    topic: string;
+    /** True when a /research shortcut prefix was present. */
+    shortcut: boolean;
+    needsClarification: boolean;
+    /** CONTENT_MODE_QUESTION when needsClarification, else null. */
+    clarificationQuestion: string | null;
+}
+
+/**
+ * Parse a research intake string. Shortcuts map onto the same
+ * research_start input (not separate implementations):
+ *   /research shorts <topic> | /research longform <topic> |
+ *   /research both <topic>   | /research <topic> (detect or clarify)
+ * Plain natural language without the prefix is detected the same way.
+ */
+export function parseResearchIntake(input: string): ResearchIntakeParse {
+    const raw = (input ?? "").trim();
+    const shortcutMatch = raw.match(
+        /^\/research(?:\s+(shorts|longform|long-form|long_form|both))?(?:\s+([\s\S]*))?$/i,
+    );
+    let contentMode: ContentMode | null = null;
+    let topic = raw;
+    let shortcut = false;
+    if (shortcutMatch) {
+        shortcut = true;
+        topic = (shortcutMatch[2] ?? "").trim();
+        const word = shortcutMatch[1]?.toLowerCase();
+        if (word === "shorts") contentMode = "shorts";
+        else if (word === "both") contentMode = "both";
+        else if (word) contentMode = "long_form";
+    }
+    contentMode ??= detectContentMode(topic);
+    const needsClarification = contentMode === null;
+    return {
+        contentMode,
+        topic,
+        shortcut,
+        needsClarification,
+        clarificationQuestion: needsClarification
+            ? CONTENT_MODE_QUESTION : null,
+    };
+}
+
+// ─── Video format classification ────────────────────────────────────────────
+
+/** Parse "0:45" / "12:30" / "1:02:03" / plain seconds; null if unusable. */
+export function parseDurationSeconds(value: unknown): number | null {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        return Math.round(value);
+    }
+    if (typeof value !== "string") return null;
+    const text = value.trim();
+    const clock = text.match(/^(?:(\d+):)?([0-5]?\d):([0-5]\d)$/);
+    if (clock) {
+        return Number(clock[1] ?? 0) * 3600
+            + Number(clock[2]) * 60 + Number(clock[3]);
+    }
+    const plain = Number(text.replace(/s$/i, ""));
+    return Number.isFinite(plain) && plain > 0 ? Math.round(plain) : null;
+}
+
+export interface VideoFormatClassification {
+    formatClass: VideoFormatClass;
+    durationSeconds: number | null;
+    /** How the class was decided, for provenance/report honesty. */
+    basis: "explicit_field" | "shorts_url" | "duration" | "unknown";
+}
+
+/**
+ * Classify one sampled video from observed import fields only:
+ * explicit format/isShort field > /shorts/ URL path > duration
+ * (≤60s Shorts; >180s long-form; 61–180s could be either since Shorts
+ * may run to 3 minutes, so it stays honestly "unknown").
+ * No duration and no explicit field = "unknown", never inferred from
+ * the run's contentMode.
+ */
+export function classifyVideoFormat(input: {
+    fields?: Record<string, unknown>;
+    reference?: string | null;
+    formatHint?: string | null;
+    durationSeconds?: number | null;
+}): VideoFormatClassification {
+    const fields = input.fields ?? {};
+    const durationSeconds = input.durationSeconds
+        ?? parseDurationSeconds(fields.lengthSeconds)
+        ?? parseDurationSeconds(fields.durationSeconds)
+        ?? parseDurationSeconds(fields.duration)
+        ?? parseDurationSeconds(fields.length);
+    const explicit = [input.formatHint, fields.formatClass, fields.format,
+        fields.contentType, fields.videoType]
+        .find((v): v is string => typeof v === "string" && v.trim() !== "");
+    if (explicit) {
+        const v = explicit.trim().toLowerCase().replace(/[\s-]+/g, "_");
+        if (v === "shorts" || v === "short" || v === "short_form") {
+            return { formatClass: "shorts", durationSeconds, basis: "explicit_field" };
+        }
+        if (v === "long_form" || v === "longform" || v === "long") {
+            return { formatClass: "long_form", durationSeconds, basis: "explicit_field" };
+        }
+    }
+    if (fields.isShort === true || fields.isShorts === true) {
+        return { formatClass: "shorts", durationSeconds, basis: "explicit_field" };
+    }
+    if (input.reference && /\/shorts\//i.test(input.reference)) {
+        return { formatClass: "shorts", durationSeconds, basis: "shorts_url" };
+    }
+    if (durationSeconds !== null) {
+        if (durationSeconds <= 60) {
+            return { formatClass: "shorts", durationSeconds, basis: "duration" };
+        }
+        if (durationSeconds > 180) {
+            return { formatClass: "long_form", durationSeconds, basis: "duration" };
+        }
+    }
+    return { formatClass: "unknown", durationSeconds, basis: "unknown" };
 }

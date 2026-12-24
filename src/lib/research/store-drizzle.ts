@@ -3,7 +3,7 @@
 // "../../db") so importing the research index in tests/tools does not require
 // DATABASE_URL; callers may also inject a db instance explicitly.
 
-import { and, asc, desc, eq, isNotNull, lte } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, lte } from "drizzle-orm";
 import {
     analysisResults, channels, competitorReferences, evidenceSources,
     nicheCandidates, productionManifests, researchRuns, videoPlans,
@@ -13,8 +13,13 @@ import type { DB } from "../../db";
 import type {
     AnalysisRecord, CompetitorRecord, EvidenceRecord, NicheCandidateRecord,
     ProductionManifestRecord, ResearchPhase, ResearchRunRecord,
-    ResearchRunStatus, ResearchStore, VideoPlanRecord, VideoSampleRecord,
+    ContentMode, ResearchRunStatus, VideoFormatClass,
+    VideoPlanRecord, VideoSampleRecord,
 } from "./types";
+import {
+    REPORT_REGENERATION_BLOCKER, retentionScrubbedFields,
+    type ResearchJobsStore,
+} from "./jobs";
 
 const iso = (d: Date | null | undefined): string | null =>
     d ? d.toISOString() : null;
@@ -26,26 +31,31 @@ const toRun = (r: RunRow): ResearchRunRecord => ({
     id: r.id, userId: r.userId, channelId: r.channelId,
     goal: r.goal, language: r.language, regions: r.regions ?? [],
     audience: r.audience, format: r.format,
+    contentMode: (r.contentMode as ContentMode | null) ?? null,
+    clarificationNeeded: r.clarificationNeeded ?? false,
     phase: r.phase as ResearchPhase, status: r.status as ResearchRunStatus,
     progress: r.progress, blockers: r.blockers ?? [],
     retryCount: r.retryCount, reportVersion: r.reportVersion,
     createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(),
 });
 
-export function createDrizzleResearchStore(injectedDb?: DB): ResearchStore {
+export function createDrizzleResearchStore(injectedDb?: DB): ResearchJobsStore {
     let cached: DB | null = injectedDb ?? null;
     const getDb = async (): Promise<DB> => {
         if (!cached) cached = (await import("../../db")).db;
         return cached;
     };
 
-    const store: ResearchStore = {
+    const store: ResearchJobsStore = {
         async createRun(run) {
             const db = await getDb();
             const [row] = await db.insert(researchRuns).values({
                 id: run.id, userId: run.userId, channelId: run.channelId,
                 goal: run.goal, language: run.language, regions: run.regions,
-                audience: run.audience, format: run.format, phase: run.phase,
+                audience: run.audience, format: run.format,
+                contentMode: run.contentMode,
+                clarificationNeeded: run.clarificationNeeded,
+                phase: run.phase,
                 status: run.status, progress: run.progress,
                 blockers: run.blockers, retryCount: run.retryCount,
                 reportVersion: run.reportVersion,
@@ -70,6 +80,8 @@ export function createDrizzleResearchStore(injectedDb?: DB): ResearchStore {
                 ...(patch.regions !== undefined ? { regions: patch.regions } : {}),
                 ...(patch.audience !== undefined ? { audience: patch.audience } : {}),
                 ...(patch.format !== undefined ? { format: patch.format } : {}),
+                ...(patch.contentMode !== undefined ? { contentMode: patch.contentMode } : {}),
+                ...(patch.clarificationNeeded !== undefined ? { clarificationNeeded: patch.clarificationNeeded } : {}),
                 ...(patch.phase !== undefined ? { phase: patch.phase } : {}),
                 ...(patch.status !== undefined ? { status: patch.status } : {}),
                 ...(patch.progress !== undefined ? { progress: patch.progress } : {}),
@@ -179,6 +191,8 @@ export function createDrizzleResearchStore(injectedDb?: DB): ResearchStore {
                 id: row.id, runId: row.runId, userId: row.userId,
                 competitorId: row.competitorId, evidenceId: row.evidenceId,
                 reference: row.reference, title: row.title, format: row.format,
+                formatClass: row.formatClass,
+                durationSeconds: row.durationSeconds,
                 reviewLevel: row.reviewLevel, fields: row.fields,
                 notes: row.notes, thumbnailRef: row.thumbnailRef,
                 createdAt: new Date(row.createdAt),
@@ -259,6 +273,97 @@ export function createDrizzleResearchStore(injectedDb?: DB): ResearchStore {
             }).from(channels).where(eq(channels.id, channelId)).limit(1);
             return rows[0] ?? null;
         },
+        // Cascade-safe retention (jobs.ts), one transaction: scrub
+        // dependents, delete derived analysis/plan, delete the expired
+        // evidence, flag affected runs for report regeneration. FK
+        // onDelete:"set null" alone would leave expired API data in
+        // sample/competitor fields and cached analysis/report rows.
+        async deleteExpiredEvidenceCascade(nowIso) {
+            const db = await getDb();
+            const now = new Date(nowIso);
+            return db.transaction(async (tx) => {
+                const expired = await tx.select({
+                    id: evidenceSources.id, runId: evidenceSources.runId,
+                }).from(evidenceSources).where(and(
+                    isNotNull(evidenceSources.expiresAt),
+                    lte(evidenceSources.expiresAt, now),
+                ));
+                const result = {
+                    evidenceDeleted: 0, samplesScrubbed: 0,
+                    competitorsScrubbed: 0, nicheCandidatesScrubbed: 0,
+                    analysesDeleted: 0, plansDeleted: 0,
+                    runsFlaggedForReportRegeneration: [] as string[],
+                };
+                if (expired.length === 0) return result;
+                const expiredIds = expired.map((e) => e.id);
+                const affectedRunIds = [...new Set(expired.map((e) => e.runId))];
+                const scrubbed = retentionScrubbedFields(nowIso);
+
+                const samples = await tx.update(videoSamples).set({
+                    evidenceId: null, fields: scrubbed,
+                    notes: null, thumbnailRef: null,
+                }).where(inArray(videoSamples.evidenceId, expiredIds))
+                    .returning({ id: videoSamples.id });
+                result.samplesScrubbed = samples.length;
+
+                const competitors = await tx.update(competitorReferences)
+                    .set({ evidenceId: null, fields: scrubbed })
+                    .where(inArray(competitorReferences.evidenceId, expiredIds))
+                    .returning({ id: competitorReferences.id });
+                result.competitorsScrubbed = competitors.length;
+
+                const candidates = await tx.select().from(nicheCandidates)
+                    .where(inArray(nicheCandidates.runId, affectedRunIds));
+                for (const candidate of candidates) {
+                    const kept = (candidate.evidenceIds ?? []).filter(
+                        (id) => !expiredIds.includes(id),
+                    );
+                    if (kept.length !== (candidate.evidenceIds ?? []).length) {
+                        await tx.update(nicheCandidates)
+                            .set({ evidenceIds: kept })
+                            .where(eq(nicheCandidates.id, candidate.id));
+                        result.nicheCandidatesScrubbed++;
+                    }
+                }
+
+                const analyses = await tx.delete(analysisResults)
+                    .where(inArray(analysisResults.runId, affectedRunIds))
+                    .returning({ id: analysisResults.id });
+                result.analysesDeleted = analyses.length;
+                const plans = await tx.delete(videoPlans)
+                    .where(inArray(videoPlans.runId, affectedRunIds))
+                    .returning({ id: videoPlans.id });
+                result.plansDeleted = plans.length;
+
+                const deleted = await tx.delete(evidenceSources)
+                    .where(inArray(evidenceSources.id, expiredIds))
+                    .returning({ id: evidenceSources.id });
+                result.evidenceDeleted = deleted.length;
+
+                const runs = await tx.select().from(researchRuns)
+                    .where(inArray(researchRuns.id, affectedRunIds));
+                for (const run of runs) {
+                    const blockers = run.blockers ?? [];
+                    await tx.update(researchRuns).set({
+                        blockers: blockers.includes(REPORT_REGENERATION_BLOCKER)
+                            ? blockers
+                            : [...blockers, REPORT_REGENERATION_BLOCKER],
+                        reportVersion: run.reportVersion + 1,
+                        updatedAt: now,
+                    }).where(eq(researchRuns.id, run.id));
+                    result.runsFlaggedForReportRegeneration.push(run.id);
+                }
+                return result;
+            });
+        },
+        async listActiveRunsUpdatedBefore(beforeIso, limit) {
+            const db = await getDb();
+            const rows = await db.select().from(researchRuns).where(and(
+                eq(researchRuns.status, "active"),
+                lt(researchRuns.updatedAt, new Date(beforeIso)),
+            )).orderBy(asc(researchRuns.updatedAt)).limit(limit);
+            return rows.map(toRun);
+        },
     };
     return store;
 }
@@ -294,6 +399,8 @@ function toSample(r: typeof videoSamples.$inferSelect): VideoSampleRecord {
         id: r.id, runId: r.runId, userId: r.userId,
         competitorId: r.competitorId, evidenceId: r.evidenceId,
         reference: r.reference, title: r.title, format: r.format,
+        formatClass: (r.formatClass as VideoFormatClass) ?? "unknown",
+        durationSeconds: r.durationSeconds ?? null,
         reviewLevel: r.reviewLevel as VideoSampleRecord["reviewLevel"],
         fields: r.fields ?? {}, notes: r.notes, thumbnailRef: r.thumbnailRef,
         createdAt: r.createdAt.toISOString(),

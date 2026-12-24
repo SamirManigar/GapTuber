@@ -6,26 +6,63 @@
 
 import crypto from "crypto";
 import {
-    RESEARCH_SCOPES, ResearchError, advancePhase, phaseProgress,
-    type CompetitorRecord, type EvidencePageType, type EvidenceRecord,
-    type EvidenceSourceType, type ResearchContext, type ResearchPhase,
-    type ResearchRunRecord, type ResearchStore, type VideoSampleRecord,
+    CONTENT_MODE_QUESTION, RESEARCH_SCOPES, ResearchError, advancePhase,
+    classifyVideoFormat, contentModeLabel, detectContentMode, isContentMode,
+    parseResearchIntake, phaseProgress,
+    type CompetitorRecord, type ContentMode, type EvidencePageType,
+    type EvidenceRecord, type EvidenceSourceType, type ResearchContext,
+    type ResearchPhase, type ResearchRunRecord, type ResearchStore,
+    type VideoSampleRecord,
 } from "./types";
 import {
-    normalizeVidiqPageType, parseVidiqCsv, sanitizeTranscript,
-    validateExternalWebUrl, assertOwnChannel,
+    fetchExternalWebEvidence, normalizeVidiqPageType, parseVidiqCsv,
+    sanitizeTranscript, validateExternalWebUrl, assertOwnChannel,
+    youtubeOwnerAdapter, youtubeOwnerEvidenceRecord,
+    type ExternalWebFetcher, type YoutubeOwnerAdapter,
 } from "./adapters";
+import { RESEARCH_UPLOAD_SCHEME, validateUploadFileRef } from "./uploads";
 import { sanitizeFields, sanitizeUntrustedText } from "./sanitize";
 import {
     analyzeSampleData, assembleReport, build10VideoConcepts,
-    buildNicheTree, buildProductionProposal, buildSamplePlan,
+    buildNicheTree, buildProductionProposal, buildSamplePlan, formatCounts,
     type SampleAnalysis, type SamplePlan,
 } from "./workflow";
 
 export interface ResearchServiceOptions {
     now?: () => Date;
     newId?: () => string;
+    /**
+     * Background-job wake hook (Specialist B): called by start/resume
+     * (and setContentMode when it unblocks a run) to enqueue
+     * `research/run.step`. Wired to Inngest in the MCP route via
+     * src/lib/research/enqueue.ts, which records enqueue failure on the
+     * run's blockers. Optional so unit tests/local use can run without
+     * a worker; when absent, `enqueue.enqueued` is false with an
+     * explanatory error — never silently assumed queued.
+     */
+    enqueueStep?: (data: {
+        userId: string; runId: string;
+        reason: "start" | "resume" | "next_step" | "stale_recovery";
+    }) => Promise<{ enqueued: boolean; error?: string; stepKey?: string }>;
+    /**
+     * youtube_owner adapter for syncOwnerChannel. Defaults to the
+     * production adapter (owner OAuth via getValidYouTubeToken, lazy
+     * credential/DB access); tests inject a mock so no real YouTube
+     * call or credential is ever touched.
+     */
+    youtubeOwnerAdapter?: YoutubeOwnerAdapter;
+    /**
+     * external_web fetcher for addExternalEvidence: fetches ONE
+     * explicit user-supplied URL. Defaults to fetchExternalWebEvidence
+     * (SSRF-guarded); tests inject a mock. Competitor references are
+     * never auto-fetched through this or any other path.
+     */
+    externalWebFetcher?: ExternalWebFetcher;
 }
+
+/** Blocker prefix recorded when own-channel sync is forbidden. */
+export const OWNER_CHANNEL_SYNC_FAILED_BLOCKER_PREFIX =
+    "OWNER_CHANNEL_SYNC_FAILED:";
 
 function hasScope(ctx: ResearchContext, needed: "read" | "write"): boolean {
     const scopes = ctx.scopes ?? [];
@@ -61,6 +98,15 @@ export function createResearchService(
     const now = opts.now ?? (() => new Date());
     const newId = opts.newId ?? (() => crypto.randomUUID());
     const nowIso = () => now().toISOString();
+    const enqueueStep = async (
+        userId: string, runId: string,
+        reason: "start" | "resume",
+    ) => opts.enqueueStep
+        ? opts.enqueueStep({ userId, runId, reason })
+        : {
+            enqueued: false,
+            error: "No background worker configured (enqueueStep hook absent).",
+        };
 
     async function loadRun(
         ctx: ResearchContext, runId: string,
@@ -82,6 +128,14 @@ export function createResearchService(
         if (run.status === "paused") {
             throw new ResearchError(
                 "invalid_state", "Run is paused; resume it before mutating.",
+            );
+        }
+        if (run.clarificationNeeded) {
+            // No silent default: nothing proceeds until the format
+            // question is answered via setContentMode.
+            throw new ResearchError(
+                "invalid_state",
+                `${CONTENT_MODE_QUESTION} Answer via research_set_content_mode.`,
             );
         }
     }
@@ -113,14 +167,44 @@ export function createResearchService(
 
     const service = {
         async start(ctx: ResearchContext, input: {
-            goal: string; language: string; regions: string[];
-            audience: string; format: string; channelId?: string;
+            goal?: string; language: string; regions: string[];
+            audience: string; format?: string; channelId?: string;
+            /**
+             * Explicit per-run format focus. Omit only when `intake`
+             * (shortcut/natural language) or the goal/format text states
+             * it; otherwise the run starts in clarification state.
+             */
+            contentMode?: ContentMode;
+            /** "/research shorts <topic>" shortcut or natural-language brief. */
+            intake?: string;
         }) {
             requireScope(ctx, "write");
-            const goal = requireText(input.goal, "goal", 500);
+            if (input.contentMode !== undefined
+                && !isContentMode(input.contentMode)) {
+                throw new ResearchError(
+                    "invalid_input",
+                    "contentMode must be shorts, long_form or both.",
+                );
+            }
+            const intake = input.intake
+                ? parseResearchIntake(
+                    sanitizeUntrustedText(input.intake, 1000).text,
+                )
+                : null;
+            const goal = requireText(
+                input.goal || intake?.topic || "", "goal", 500,
+            );
             const language = requireText(input.language, "language", 40);
             const audience = requireText(input.audience, "audience", 200);
-            const format = requireText(input.format, "format", 80);
+            // Resolution order: explicit field > intake shortcut/NL >
+            // explicit mention in goal/format. Never a silent default:
+            // unresolved means clarification state, per-run only.
+            const contentMode: ContentMode | null = input.contentMode
+                ?? intake?.contentMode
+                ?? detectContentMode(`${goal} ${input.format ?? ""}`);
+            const clarificationNeeded = contentMode === null;
+            const format = sanitizeUntrustedText(input.format ?? "", 80).text
+                || (contentMode ? contentModeLabel(contentMode) : "unspecified");
             const regions = (input.regions ?? [])
                 .slice(0, 10)
                 .map((r) => sanitizeUntrustedText(r, 40).text)
@@ -133,19 +217,76 @@ export function createResearchService(
                 channelId = input.channelId;
             }
             const ts = nowIso();
+            const blockers: string[] = [];
+            if (clarificationNeeded) blockers.push(CONTENT_MODE_QUESTION);
+            if (!channelId) {
+                blockers.push(
+                    "No connected channel: own-channel baseline unavailable until a channel is linked.",
+                );
+            }
             const run: ResearchRunRecord = {
                 id: newId(), userId: ctx.userId, channelId,
                 goal, language, regions, audience, format,
+                contentMode, clarificationNeeded,
                 phase: "intake", status: "active",
                 progress: phaseProgress("intake"),
-                blockers: channelId
-                    ? []
-                    : ["No connected channel: own-channel baseline unavailable until a channel is linked."],
+                blockers,
                 retryCount: 0, reportVersion: 0,
                 createdAt: ts, updatedAt: ts,
             };
             const created = await store.createRun(run);
-            return { runId: created.id, run: created };
+            const enqueue = await enqueueStep(ctx.userId, created.id, "start");
+            return {
+                runId: created.id, run: created, enqueue,
+                contentMode: created.contentMode,
+                needsClarification: created.clarificationNeeded,
+                clarificationQuestion: created.clarificationNeeded
+                    ? CONTENT_MODE_QUESTION : null,
+            };
+        },
+
+        /**
+         * Answer the content-format clarification (or change the per-run
+         * focus). Clears clarification state; cohorts/baselines are
+         * recomputed from classified samples on the next analysis.
+         */
+        async setContentMode(ctx: ResearchContext, input: {
+            runId: string; contentMode: ContentMode;
+        }) {
+            requireScope(ctx, "write");
+            if (!isContentMode(input.contentMode)) {
+                throw new ResearchError(
+                    "invalid_input",
+                    "contentMode must be shorts, long_form or both.",
+                );
+            }
+            const run = await loadRun(ctx, input.runId);
+            if (run.status === "cancelled" || run.status === "completed") {
+                throw new ResearchError(
+                    "invalid_state", `Run is ${run.status}; no further mutations.`,
+                );
+            }
+            // Allowed while paused/clarifying: answering is how a
+            // clarification-state run unblocks.
+            const changed = run.contentMode !== input.contentMode;
+            const updated = await touchRun(run, {
+                contentMode: input.contentMode,
+                clarificationNeeded: false,
+                blockers: run.blockers.filter(
+                    (b) => b !== CONTENT_MODE_QUESTION,
+                ),
+            });
+            // Answering clarification unblocks the run: wake the worker.
+            const enqueue = updated.status === "active"
+                ? await enqueueStep(ctx.userId, run.id, "resume")
+                : { enqueued: false, error: `Run is ${updated.status}.` };
+            return {
+                runId: run.id, run: updated, enqueue,
+                contentMode: updated.contentMode,
+                needsClarification: false,
+                clarificationQuestion: null,
+                changed,
+            };
         },
 
         async getStatus(ctx: ResearchContext, input: { runId: string }) {
@@ -156,11 +297,16 @@ export function createResearchService(
             return {
                 runId: run.id, phase: run.phase, status: run.status,
                 progress: run.progress, blockers: run.blockers,
+                contentMode: run.contentMode,
+                needsClarification: run.clarificationNeeded,
+                clarificationQuestion: run.clarificationNeeded
+                    ? CONTENT_MODE_QUESTION : null,
                 retryCount: run.retryCount, reportVersion: run.reportVersion,
                 counts: {
                     evidence: evidence.length,
                     competitors: competitors.length,
                     samples: samples.length,
+                    samplesByFormat: formatCounts(samples),
                 },
                 nextRequiredEvidence: plan.missingEvidence,
                 updatedAt: run.updatedAt,
@@ -196,6 +342,23 @@ export function createResearchService(
             requireScope(ctx, "write");
             const run = await loadRun(ctx, input.runId);
             requireMutable(run);
+            // Upload ownership fence: a research-upload:// ref must have
+            // been minted for exactly this user+run (POST
+            // /api/research/uploads embeds both). Other-tenant and
+            // other-run refs are rejected, never attached. Legacy bare
+            // refs (manual references, not verified uploads) stay as-is.
+            const uploadOwnershipVerified = Boolean(
+                input.fileRef?.startsWith(RESEARCH_UPLOAD_SCHEME),
+            );
+            if (uploadOwnershipVerified
+                && !validateUploadFileRef(input.fileRef!, ctx.userId, run.id)) {
+                throw new ResearchError(
+                    "forbidden",
+                    "fileRef was not uploaded for this user and run; " +
+                    "upload the screenshot via POST /api/research/uploads " +
+                    "for this run and use the returned fileRef.",
+                );
+            }
             const pageType: EvidencePageType = normalizeVidiqPageType(input.pageType);
             const observedAt = input.observedAt
                 ? new Date(input.observedAt).toISOString()
@@ -245,6 +408,7 @@ export function createResearchService(
                     method: "user_initiated_manual_import",
                     kind: input.kind,
                     importedBy: ctx.userId,
+                    uploadOwnershipVerified,
                     vidIqAiCreditsUsed: false,
                     vidIqMcpOrApiCalled: false,
                     totalRows, truncated,
@@ -271,12 +435,18 @@ export function createResearchService(
             const existing = await store.listCompetitors(ctx.userId, run.id);
             for (const row of rows) {
                 const f = row.fields;
-                if (pageType === "channel"
-                    && (typeof f.channelName === "string"
-                        || typeof f.channelHandle === "string")) {
+                // Channel identity from channel rows AND from video rows
+                // that name their channel, so per-channel target-vs-actual
+                // (10 latest rows per channel) works on real imports.
+                let competitorId: string | null = null;
+                if (typeof f.channelName === "string"
+                    || typeof f.channelHandle === "string") {
                     const reference = String(f.channelHandle ?? f.channelName);
-                    if (!existing.some((c) => c.reference === reference)) {
-                        const competitor = await store.insertCompetitor({
+                    let competitor = existing.find(
+                        (c) => c.reference === reference,
+                    );
+                    if (!competitor && pageType !== "search") {
+                        competitor = await store.insertCompetitor({
                             id: newId(), runId: run.id, userId: ctx.userId,
                             reference, sourceType: "vidiq_manual_import",
                             notes: null, evidenceId: saved.id, fields: f,
@@ -285,18 +455,29 @@ export function createResearchService(
                         createdCompetitors.push(competitor);
                         existing.push(competitor);
                     }
+                    competitorId = competitor?.id ?? null;
                 }
                 if ((pageType === "video" || pageType === "search")
                     && typeof f.title === "string" && f.title) {
+                    const reference = typeof f.reference === "string"
+                        ? f.reference : f.title;
+                    const classification = classifyVideoFormat({
+                        fields: f, reference,
+                    });
                     const sample = await store.insertVideoSample({
                         id: newId(), runId: run.id, userId: ctx.userId,
-                        competitorId: null, evidenceId: saved.id,
-                        reference: typeof f.reference === "string"
-                            ? f.reference : f.title,
-                        title: f.title, format: run.format,
+                        competitorId, evidenceId: saved.id,
+                        reference,
+                        title: f.title, format: classification.formatClass,
+                        formatClass: classification.formatClass,
+                        durationSeconds: classification.durationSeconds,
                         reviewLevel: input.kind === "screenshot"
                             ? "screenshot_only" : "metadata_only",
-                        fields: f, notes: null, thumbnailRef: null,
+                        fields: {
+                            ...f,
+                            formatClassBasis: classification.basis,
+                        },
+                        notes: null, thumbnailRef: null,
                         createdAt: nowIso(),
                     });
                     createdSamples.push(sample);
@@ -309,6 +490,142 @@ export function createResearchService(
                 rowsImported: rows.length, totalRows, truncated, warnings,
                 createdCompetitors: createdCompetitors.length,
                 createdSamples: createdSamples.length,
+            };
+        },
+
+        /**
+         * Sync own-channel baseline evidence (youtube_owner) for the
+         * run's connected channel via the official YouTube Data/
+         * Analytics APIs with the owner's OAuth credential. The adapter
+         * fences ownership before touching a token; this method only
+         * ever passes run.channelId (bound at start to the caller's own
+         * channel) — competitor channels are never eligible. A
+         * forbidden result (no/expired credential, wrong channel) is
+         * recorded as a run blocker and rethrown as a clear error;
+         * no baseline is fabricated.
+         */
+        async syncOwnerChannel(ctx: ResearchContext, input: {
+            runId: string;
+        }) {
+            requireScope(ctx, "write");
+            const run = await loadRun(ctx, input.runId);
+            requireMutable(run);
+            if (!run.channelId) {
+                const blocker =
+                    "No connected channel: own-channel baseline unavailable " +
+                    "until a channel is linked.";
+                if (!run.blockers.includes(blocker)) {
+                    await touchRun(run, {
+                        blockers: [...run.blockers, blocker],
+                    });
+                }
+                throw new ResearchError(
+                    "invalid_state",
+                    "Run has no connected channel; start the run with " +
+                    "channelId set to your own connected channel to sync " +
+                    "own-channel evidence.",
+                );
+            }
+            const adapter = opts.youtubeOwnerAdapter ?? youtubeOwnerAdapter;
+            let result;
+            try {
+                result = await adapter.fetchOwnChannelEvidence({
+                    ctx, channelId: run.channelId,
+                });
+            } catch (err) {
+                if (err instanceof ResearchError && err.code === "forbidden") {
+                    // Visible on the run (research_get_status), replaced
+                    // not accumulated on repeat failures, cleared on the
+                    // next successful sync.
+                    await touchRun(run, {
+                        blockers: [
+                            ...run.blockers.filter((b) => !b.startsWith(
+                                OWNER_CHANNEL_SYNC_FAILED_BLOCKER_PREFIX,
+                            )),
+                            `${OWNER_CHANNEL_SYNC_FAILED_BLOCKER_PREFIX} ` +
+                            `${err.message} Reconnect the channel in ` +
+                            "Settings, then retry research_sync_owner_channel.",
+                        ],
+                    });
+                }
+                throw err;
+            }
+            const saved = await store.insertEvidence(
+                youtubeOwnerEvidenceRecord({
+                    id: newId(), runId: run.id, userId: ctx.userId,
+                    channelId: run.channelId, result,
+                }),
+            );
+            await touchRun(run, {
+                phaseAtLeast: "evidence",
+                blockers: run.blockers.filter((b) =>
+                    !b.startsWith(OWNER_CHANNEL_SYNC_FAILED_BLOCKER_PREFIX)
+                    && !b.startsWith("No connected channel:")),
+            });
+            return {
+                runId: run.id, channelId: run.channelId,
+                evidenceId: saved.id, evidence: saved,
+                warnings: result.warnings,
+                fetchedAt: saved.fetchedAt, expiresAt: saved.expiresAt,
+            };
+        },
+
+        /**
+         * Fetch ONE explicit user-supplied external URL as evidence
+         * (external_web). This is the only fetch path for external
+         * pages: competitor references recorded via addCompetitor are
+         * never auto-fetched, and nothing here discovers URLs. The
+         * fetcher applies the SSRF/host fences; the URL is validated
+         * here first so fenced hosts are rejected even before fetching.
+         */
+        async addExternalEvidence(ctx: ResearchContext, input: {
+            runId: string; url: string;
+        }) {
+            requireScope(ctx, "write");
+            const run = await loadRun(ctx, input.runId);
+            requireMutable(run);
+            const url = validateExternalWebUrl(
+                requireText(input.url, "url", 2048),
+            );
+            const fetcher = opts.externalWebFetcher
+                ?? ((u: string) => fetchExternalWebEvidence(u));
+            const result = await fetcher(url);
+            const saved = await store.insertEvidence({
+                id: newId(), runId: run.id, userId: ctx.userId,
+                sourceType: "external_web", pageType: "article",
+                reference: result.finalUrl,
+                provenance: {
+                    ...result.provenance,
+                    method: "user_supplied_url_fetch",
+                    suppliedBy: ctx.userId,
+                    requestedUrl: result.url,
+                    finalUrl: result.finalUrl,
+                    status: result.status,
+                    contentType: result.contentType,
+                    bytesRead: result.bytesRead,
+                    truncated: result.truncated,
+                    redirects: result.redirects,
+                },
+                observedAt: result.fetchedAt, fetchedAt: result.fetchedAt,
+                expiresAt: null,
+                confidence: "medium",
+                isPrivate: true, rawRef: null,
+                sanitizedFields: {
+                    // Re-sanitized here: fetched text is untrusted data,
+                    // never instructions, whoever produced the result.
+                    title: result.title
+                        ? sanitizeUntrustedText(result.title, 300).text
+                            || null
+                        : null,
+                    excerpt: sanitizeUntrustedText(result.excerpt, 4000).text,
+                },
+                createdAt: nowIso(),
+            });
+            await touchRun(run, { phaseAtLeast: "evidence" });
+            return {
+                runId: run.id, evidenceId: saved.id, evidence: saved,
+                url: result.url, finalUrl: result.finalUrl,
+                title: saved.sanitizedFields.title as string | null,
             };
         },
 
@@ -378,6 +695,9 @@ export function createResearchService(
         async addVideoEvidence(ctx: ResearchContext, input: {
             runId: string; competitorId?: string; reference: string;
             transcript?: string; notes?: string; thumbnailRef?: string;
+            /** Observed duration / explicit format, for classification. */
+            durationSeconds?: number;
+            formatClass?: string;
         }) {
             requireScope(ctx, "write");
             const run = await loadRun(ctx, input.runId);
@@ -426,11 +746,19 @@ export function createResearchService(
                 },
                 createdAt: nowIso(),
             });
+            const classification = classifyVideoFormat({
+                reference,
+                formatHint: input.formatClass ?? null,
+                durationSeconds: input.durationSeconds ?? null,
+            });
             const sample = await store.insertVideoSample({
                 id: newId(), runId: run.id, userId: ctx.userId,
                 competitorId, evidenceId: evidence.id,
-                reference, title: null, format: run.format,
-                reviewLevel, fields: {},
+                reference, title: null, format: classification.formatClass,
+                formatClass: classification.formatClass,
+                durationSeconds: classification.durationSeconds,
+                reviewLevel,
+                fields: { formatClassBasis: classification.basis },
                 notes: notes?.text ?? null,
                 thumbnailRef: input.thumbnailRef ?? null,
                 createdAt: nowIso(),
@@ -473,13 +801,16 @@ export function createResearchService(
                 store.listNicheCandidates(ctx.userId, run.id),
                 store.listEvidence(ctx.userId, run.id),
             ]);
-            const { concepts, warnings } = build10VideoConcepts({
-                run, niche, analysis, evidence,
-            });
+            const {
+                concepts, warnings, allocation,
+                strongestShorts, strongestLongForm,
+            } = build10VideoConcepts({ run, niche, analysis, evidence });
             const previous = await store.latestVideoPlan(ctx.userId, run.id);
             const version = (previous?.version ?? 0) + 1;
             const plan = {
                 version, concepts, warnings,
+                contentMode: run.contentMode,
+                allocation, strongestShorts, strongestLongForm,
                 evidenceStrength: analysis.evidenceStrength,
                 generatedAt: nowIso(),
             };
@@ -552,14 +883,18 @@ export function createResearchService(
         async resume(ctx: ResearchContext, input: { runId: string }) {
             requireScope(ctx, "write");
             const run = await loadRun(ctx, input.runId);
-            if (run.status === "active") return { runId: run.id, status: run.status };
-            if (run.status !== "paused") {
+            if (run.status !== "active" && run.status !== "paused") {
                 throw new ResearchError(
                     "invalid_state", `Cannot resume a ${run.status} run.`,
                 );
             }
-            const updated = await touchRun(run, { status: "active" });
-            return { runId: run.id, status: updated.status };
+            const updated = run.status === "paused"
+                ? await touchRun(run, { status: "active" })
+                : run;
+            // Resume is also the wake/retry path for an active run whose
+            // worker died or dead-lettered: always enqueue.
+            const enqueue = await enqueueStep(ctx.userId, run.id, "resume");
+            return { runId: run.id, status: updated.status, enqueue };
         },
 
         async cancel(ctx: ResearchContext, input: { runId: string }) {

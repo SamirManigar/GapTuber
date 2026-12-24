@@ -19,6 +19,8 @@ const store = new Map<string, RateLimitEntry>();
 export interface RateLimitResult {
     /** Whether the request is within the rate limit */
     allowed: boolean;
+    /** True when Redis was configured but unreachable (failClosed only). */
+    unavailable?: boolean;
     /** Requests remaining in the current window */
     remaining: number;
     /** Milliseconds until the window resets */
@@ -91,7 +93,10 @@ function getRedisLimiter(max: number, windowMs: number): Ratelimit {
  * @param max       Max requests allowed per window
  * @param windowMs  Window size in milliseconds (e.g. 60_000 for 1 minute)
  */
-export async function rateLimit(key: string, max: number, windowMs: number): Promise<RateLimitResult> {
+export async function rateLimit(
+    key: string, max: number, windowMs: number,
+    opts?: { failClosed?: boolean },
+): Promise<RateLimitResult> {
     if (!redisClient) {
         // Fallback to in-memory if Redis is not configured
         return inMemoryRateLimit(key, max, windowMs);
@@ -107,6 +112,12 @@ export async function rateLimit(key: string, max: number, windowMs: number): Pro
             resetMs: Math.max(0, reset - Date.now())
         };
     } catch (e) {
+        if (opts?.failClosed) {
+            // Callers that must not run unthrottled (Research MCP in
+            // production) get an explicit unavailable signal -> 503.
+            logger.error("[RateLimit] Redis error — failing closed:", e);
+            return { allowed: false, remaining: 0, resetMs: 0, unavailable: true };
+        }
         logger.error("[RateLimit] Redis error — failing open:", e);
         return { allowed: true, remaining: 1, resetMs: 0 };
     }

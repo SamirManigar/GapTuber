@@ -38,19 +38,85 @@ CSV upload remains a first-class fallback.
 | vidIQ extension registration | ✅ Loaded unpacked via `--load-extension`; service worker target `chrome-extension://pachckjkecffpdphbpmfolblodfkgbhl/background.bundle.js` present in CDP target list on two consecutive launches; id present in profile `Default/Preferences` → `extensions.settings` |
 | Extension persistence model | ⚠️ **Per-launch, not a Web Store install.** Relaunching *without* `--load-extension` → extension absent (proven). `launch.sh` re-passes the flag every launch, and both the unpacked files and profile persist on disk, so the extension + its stored state survive restarts *as long as launches go through `launch.sh`*. No auto-update: re-run `fetch-vidiq.sh` to update |
 | YouTube/vidIQ reachability from this profile | ❓ **Not tested** — navigating youtube.com was out of scope for the proof. Egress is proxied/filtered (see `clients2.google.com` 403), so reachability must be confirmed by the owner in a user-visible session before relying on it |
-| User-visible remote view of *this* profile | ❌ **Not available from repo code.** Xvfb is headful-but-invisible: nobody can see or click it. There is no VNC/noVNC in these scripts, and adding a public one is forbidden |
+| User-visible remote view of *this* profile | ⚠️ **Localhost PoC only** (`remote-view.mjs`, proof passed 23 Dec 2026 on a local page): CDP JPEG frame + click/key relay on 127.0.0.1 behind a 10-min HMAC token, no navigation endpoint. Not deployed; needs an owner-operated authenticated tunnel. No VNC/noVNC; a public one is forbidden |
 | Muse cloud-browser takeover | ⚠️ User-visible and owner-operable, but it is a **separate Muse-managed profile**: repo code cannot install the vidIQ extension into it, cannot point it at `browser-profile`, and cannot control its profile/extensions |
 | Sandbox | ⚠️ `--no-sandbox` is required because the VM runs as root. Prefer a dedicated Google account for research capture, not a primary personal account |
 | CDP | Localhost-only (`127.0.0.1:19223`), used by `proof.mjs` for the local proof page only; `launch.sh` leaves it **off** unless `RESEARCH_BROWSER_CDP=1` |
 
 ### The honest gap
 
-The browser/profile/extension mechanics all work on the VM. What does
-**not** exist yet is a secure, user-visible way for the owner to see and
-operate *this* Xvfb session to sign in. Until Muse provides a
-short-lived, authenticated remote view of a VM Chromium session (or an
-equivalent owner-operated surface), do not fake this capability and do
-not sign in on the owner's behalf. Use the fallback below.
+The browser/profile/extension mechanics all work on the VM. A localhost-only CDP frame/input relay PoC now exists
+(`remote-view.mjs`, see options analysis below), but it is not deployed
+and reaching it needs an owner-operated authenticated tunnel; there is
+still no hosted, user-visible remote view of this session. Do not fake
+that capability and do not sign in on the owner's behalf. Use the
+fallback below.
+
+## Remote-view options analysis (23 Dec 2026)
+
+Goal: the owner sees and operates the exact VM profile
+(`~/workspace/gaptuber-research/browser-profile`, vidIQ extension loaded
+per launch) to sign in and capture evidence manually — without public
+VNC/CDP, cookie exposure, or agent navigation of YouTube.
+
+| Option | Verdict | Why |
+|---|---|---|
+| Muse cloud-browser takeover | Available today, wrong profile | User-visible and owner-operable, but a Muse-managed profile: repo code cannot install vidIQ into it or point it at `browser-profile`. Screenshot capture only; vidIQ overlay may be absent |
+| noVNC + authenticated tunnel | Not implemented | Needs a VNC server + websockify on the VM (not present), an auth layer, and a tunnel the owner operates. More moving parts and a larger attack surface (full desktop) than the CDP relay below; revisit only if CDP relay input proves insufficient (e.g. IME, drag, file picker) |
+| CDP screencast/screenshot behind authenticated route, short-lived signed token | **PoC implemented, localhost-only** | `scripts/research-browser/remote-view.mjs`: binds 127.0.0.1 only, HMAC token (10 min default), serves JPEG frames (`Page.captureScreenshot`, ~600 ms poll) + click/key input relay; **no navigation endpoint, no raw CDP passthrough**. Proof (`proof-remote-view.mjs`, local page only): no/expired token 401, valid token JPEG frame, click reached the page, `/navigate` 404, loopback bind verified |
+| Screenshot-on-demand (agent-triggered) | Rejected as the capture route | An agent deciding when to screenshot a signed-in YouTube/vidIQ page drifts toward automated overlay collection. Owner-triggered capture inside the view (or owner upload) keeps the human in control; the relay's frame polling is display-only for the owner |
+
+Honest limits of the PoC: it is **not deployed** and must not be
+port-forwarded publicly. Reaching it today requires an owner-operated
+authenticated tunnel (e.g. `ssh -L 18766:127.0.0.1:18766 <vm>`) plus the
+token URL. Frame polling (~1.7 fps JPEG) is usable for scorecard reading
+and clicking, not smooth video. A hosted version would need GapTuber
+session auth, per-user profile isolation, token minting bound to the
+session, and audit logging — none of which this PoC claims. YouTube/
+vidIQ reachability from this profile is still untested (owner confirms
+in their own session; agents do not navigate there to check).
+
+Run it (owner-operated):
+
+```bash
+# terminal 1: capture browser with localhost CDP (owner navigates manually)
+EXTENSION_DIR=~/workspace/gaptuber-research/vidiq-extension/unpacked \
+RESEARCH_BROWSER_CDP=1 bash scripts/research-browser/launch.sh
+# terminal 2: view relay (secret 32+ chars, same for mint)
+RESEARCH_BROWSER_VIEW_SECRET='<secret>' node scripts/research-browser/remote-view.mjs
+RESEARCH_BROWSER_VIEW_SECRET='<secret>' node scripts/research-browser/remote-view.mjs --mint
+# open http://127.0.0.1:18766/?t=<token> locally or via SSH tunnel
+node scripts/research-browser/proof-remote-view.mjs  # local-page proof, exit 0 = pass
+```
+
+## User-operated capture workflow (works today, no remote view needed)
+
+Free vidIQ plan (matrix checked 23 Dec 2026, plan-dependent): CSV export
+≤10 videos per export; the intended first pass is **10 latest videos per
+channel × 20–30 channels = 200–300 candidate rows**.
+
+1. Start the run and answer the format question first
+   (`/research shorts|longform|both <topic>`, or the clarification
+   prompt). Format decides which rows count; don't mix cohorts.
+2. Pick 20–30 relevant channels (balance size/format/language/activity).
+   For each channel, in your own browser with the free vidIQ extension:
+   open the channel's videos, use the extension's CSV export for the
+   **10 latest** videos (one export per channel), save the CSV.
+   Never use AI Coach / AI tools / anything credit-consuming.
+3. Import each CSV into the run (`research_import_vidiq_evidence`,
+   kind=csv, pageType=video). Keep the channel name/handle columns —
+   rows are classified Shorts vs long-form from duration/format and
+   assigned to their channel; missing columns stay missing (no inferred
+   30-day views).
+4. Optionally capture channel-overview and video-scorecard screenshots
+   (subscribers, 7/30-day views, Outlier, VPH, engagement) and upload
+   them via `POST /api/research/uploads` (or the import UI), then attach
+   the returned `fileRef` with the fields you read off the screenshot.
+5. Check `research_sample_plan`: target vs actual by format and channel,
+   shortfalls, and missing evidence are reported honestly — a metadata
+   row is not a watched video.
+6. Repeat imports until the sample is strong enough, then
+   analyze → 10-video plan. Evidence stays private to your account.
 
 ## Owner setup / capture options (in order)
 

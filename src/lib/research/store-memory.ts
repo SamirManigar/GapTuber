@@ -5,10 +5,14 @@
 import type {
     AnalysisRecord, ChannelOwnerInfo, CompetitorRecord, EvidenceRecord,
     NicheCandidateRecord, ProductionManifestRecord, ResearchRunRecord,
-    ResearchStore, VideoPlanRecord, VideoSampleRecord,
+    VideoPlanRecord, VideoSampleRecord,
 } from "./types";
+import {
+    REPORT_REGENERATION_BLOCKER, retentionScrubbedFields,
+    type ResearchJobsStore,
+} from "./jobs";
 
-export interface MemoryResearchStore extends ResearchStore {
+export interface MemoryResearchStore extends ResearchJobsStore {
     /** Test helper: register a GapTuber channel owner for start()/fence. */
     seedChannel(
         channelId: string, userId: string, youtubeChannelId?: string | null,
@@ -42,8 +46,13 @@ export function createMemoryResearchStore(): MemoryResearchStore {
             channels.set(channelId, { userId, youtubeChannelId });
         },
         async createRun(run) {
-            runs.set(run.id, clone(run));
-            return clone(run);
+            const normalized: ResearchRunRecord = {
+                ...clone(run),
+                contentMode: run.contentMode ?? null,
+                clarificationNeeded: run.clarificationNeeded ?? false,
+            };
+            runs.set(run.id, normalized);
+            return clone(normalized);
         },
         async getRun(userId, runId) {
             const run = runs.get(runId);
@@ -83,8 +92,13 @@ export function createMemoryResearchStore(): MemoryResearchStore {
             return owned(competitors, userId, runId);
         },
         async insertVideoSample(row) {
-            samples.push(clone(row));
-            return clone(row);
+            const normalized: VideoSampleRecord = {
+                ...clone(row),
+                formatClass: row.formatClass ?? "unknown",
+                durationSeconds: row.durationSeconds ?? null,
+            };
+            samples.push(normalized);
+            return clone(normalized);
         },
         async listVideoSamples(userId, runId) {
             return owned(samples, userId, runId);
@@ -124,6 +138,88 @@ export function createMemoryResearchStore(): MemoryResearchStore {
         async getChannelOwner(channelId) {
             const owner = channels.get(channelId);
             return owner ? { ...owner } : null;
+        },
+        // Cascade-safe retention (jobs.ts): mirror of the drizzle store.
+        async deleteExpiredEvidenceCascade(nowIso) {
+            const expired = evidence.filter(
+                (e) => e.expiresAt && e.expiresAt <= nowIso,
+            );
+            const result = {
+                evidenceDeleted: 0, samplesScrubbed: 0,
+                competitorsScrubbed: 0, nicheCandidatesScrubbed: 0,
+                analysesDeleted: 0, plansDeleted: 0,
+                runsFlaggedForReportRegeneration: [] as string[],
+            };
+            if (expired.length === 0) return result;
+            const expiredIds = new Set(expired.map((e) => e.id));
+            const affectedRunIds = [...new Set(expired.map((e) => e.runId))];
+
+            for (const sample of samples) {
+                if (sample.evidenceId && expiredIds.has(sample.evidenceId)) {
+                    sample.evidenceId = null;
+                    sample.fields = retentionScrubbedFields(nowIso);
+                    sample.notes = null;
+                    sample.thumbnailRef = null;
+                    result.samplesScrubbed++;
+                }
+            }
+            for (const competitor of competitors) {
+                if (competitor.evidenceId
+                    && expiredIds.has(competitor.evidenceId)) {
+                    competitor.evidenceId = null;
+                    competitor.fields = retentionScrubbedFields(nowIso);
+                    result.competitorsScrubbed++;
+                }
+            }
+            for (const candidate of niche) {
+                const kept = candidate.evidenceIds.filter(
+                    (id) => !expiredIds.has(id),
+                );
+                if (kept.length !== candidate.evidenceIds.length) {
+                    candidate.evidenceIds = kept;
+                    result.nicheCandidatesScrubbed++;
+                }
+            }
+            // Derived analysis/plan may embed expired API data: delete,
+            // forcing regeneration from remaining evidence.
+            for (let i = analyses.length - 1; i >= 0; i--) {
+                if (affectedRunIds.includes(analyses[i].runId)) {
+                    analyses.splice(i, 1);
+                    result.analysesDeleted++;
+                }
+            }
+            for (let i = plans.length - 1; i >= 0; i--) {
+                if (affectedRunIds.includes(plans[i].runId)) {
+                    plans.splice(i, 1);
+                    result.plansDeleted++;
+                }
+            }
+            for (let i = evidence.length - 1; i >= 0; i--) {
+                if (expiredIds.has(evidence[i].id)) {
+                    evidence.splice(i, 1);
+                    result.evidenceDeleted++;
+                }
+            }
+            for (const runId of affectedRunIds) {
+                const run = runs.get(runId);
+                if (!run) continue;
+                if (!run.blockers.includes(REPORT_REGENERATION_BLOCKER)) {
+                    run.blockers = [...run.blockers, REPORT_REGENERATION_BLOCKER];
+                }
+                run.reportVersion += 1;
+                run.updatedAt = nowIso;
+                result.runsFlaggedForReportRegeneration.push(runId);
+            }
+            return result;
+        },
+        async listActiveRunsUpdatedBefore(beforeIso, limit) {
+            return clone(
+                [...runs.values()]
+                    .filter((r) => r.status === "active"
+                        && r.updatedAt < beforeIso)
+                    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+                    .slice(0, limit),
+            );
         },
     };
 }

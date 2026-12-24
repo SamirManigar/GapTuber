@@ -22,7 +22,7 @@ labelled "watched" unless authorized content was actually supplied/reviewed.
 | Protocol | SDK-negotiated (2025-03-26 / 2025-06-18 / newer); `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` |
 | GET / DELETE | `405` (no server-initiated stream; no session to terminate) |
 | Body cap | 2 MiB (`413` above) |
-| Rate limit | 120 requests/min per user (Upstash via `src/lib/rate-limit` when configured, in-memory fallback), `429` + `Retry-After: 60` |
+| Rate limit | 120 requests/min per user via shared Upstash limiter; **production without Upstash fails closed `503`** (no in-memory fallback deployed; dev/test only), `429` + `Retry-After: 60` when exceeded |
 | Server identity | `gaptuber-research` v1.0.0; tool descriptions are `v1:`-prefixed |
 
 Stateless mode was chosen over a hand-rolled JSON-RPC implementation because
@@ -86,21 +86,52 @@ not_implemented`. `not_found` is identical for missing and other-tenant runs
 
 | Tool | Scope | Inputs (required in **bold**) | Returns |
 |---|---|---|---|
-| `research_start` | write | **goal**, **language**, regions[], **audience**, **format**, channelId? (own channel only) | `{ runId, run }` |
+| `research_start` | write | goal?, **language**, regions[], **audience**, format?, contentMode? (`shorts`\|`long_form`\|`both`), intake?, channelId? (own channel only) | `{ runId, run, contentMode, needsClarification, clarificationQuestion }` |
+| `research_set_content_mode` | write | **runId**, **contentMode** (`shorts`\|`long_form`\|`both`) | `{ runId, run, contentMode, needsClarification: false, changed }` |
 | `research_get_status` | read | **runId** | phase, status, progress, blockers, counts, nextRequiredEvidence |
 | `research_niche_tree` | write | **runId**, seed? | broad→sub→hyper candidates (observation vs interpretation) |
 | `research_import_vidiq_evidence` | write | **runId**, **kind** (`csv`\|`screenshot`), **pageType** (`search`\|`video`\|`channel`), csvText?, fileRef?, observedAt?, fields? | evidenceId, rowsImported, warnings, createdCompetitors/Samples |
+| `research_sync_owner_channel` | write | **runId** | evidenceId, evidence (`youtube_owner`, 30-day expiry), warnings, fetchedAt, expiresAt |
+| `research_add_external_evidence` | write | **runId**, **url** (explicit user-supplied http(s) URL) | evidenceId, evidence (`external_web` article), url, finalUrl, title |
 | `research_add_competitor` | write | **runId**, **reference**, **sourceType** (`vidiq_manual_import`\|`external_web`\|`user_supplied`\|`licensed_provider`), notes? | `{ competitor, deduplicated }` |
 | `research_sample_plan` | write | **runId** | stratified plan (target 20–30 channels / 100 deep-reviewed), actual counts, missingEvidence |
-| `research_add_video_evidence` | write | **runId**, competitorId?, **reference**, transcript?, notes?, thumbnailRef? | evidenceId, sample, reviewLevel |
+| `research_add_video_evidence` | write | **runId**, competitorId?, **reference**, transcript?, notes?, thumbnailRef?, durationSeconds?, formatClass? | evidenceId, sample, reviewLevel |
 | `research_analyze_sample` | write | **runId** | analysis (patterns, evidenceStrength, limitations), version |
-| `research_build_10_video_plan` | write | **runId** | 10 concepts + warnings, versioned |
+| `research_build_10_video_plan` | write | **runId** | 10 format-labelled concepts + allocation + strongestShorts/strongestLongForm + warnings, versioned |
 | `research_get_report` | read | **runId** | full report: niche, evidence+provenance, sample plan, analysis, plan, limitations, next actions |
 | `research_prepare_production` | write | **runId**, **style** | proposal-only manifest (installs/creates/publishes nothing); completes the run |
 | `research_pause` / `research_resume` / `research_cancel` | write | **runId** | `{ runId, status }` (idempotent) |
 
 Full JSON schemas are served by `tools/list`; the catalogue with
 descriptions lives in `src/lib/research/mcp.ts` (`RESEARCH_MCP_TOOLS`).
+
+### Content format (`contentMode`) — explicit per run
+
+Every run carries `contentMode: shorts | long_form | both`, resolved in
+order: explicit `contentMode` input → `intake` shortcut/natural language
+→ explicit mention in goal/format. Shortcuts map onto the same
+`research_start` input: `/research shorts <topic>`,
+`/research longform <topic>`, `/research both <topic>`,
+`/research <topic>`. The Research Studio intake (`/research`) exposes the
+same choice as a Shorts | Long-form | Both segmented control with no
+default selection. If the format is not explicit, the run is created in
+clarification state (`contentMode: null`, `clarificationNeeded: true`,
+blocker + `clarificationQuestion` exactly "Should this research focus on
+Shorts, long-form videos, or both?"); mutations are blocked until
+`research_set_content_mode` answers. There is never a silent default and
+no account-wide setting carries over between runs.
+
+Sampled videos are classified `shorts | long_form | unknown` from
+duration/import fields only (explicit format field > `/shorts/` URL >
+duration ≤60s Shorts, >180s long-form, 61–180s honestly unknown).
+Single-format runs analyse that cohort only; `both` keeps separate
+cohorts, baselines, counts and evidence strength, and raw Shorts
+views/VPH are never compared against long-form. The 10-video plan labels
+every idea's format; in `both` mode it reports strongest Shorts and
+long-form lists separately plus a combined slate allocated by evidence
+weight (classified samples × strength), not a forced 5/5. Reports show
+target vs actual by format and channel (e.g. 24 channels × 10 latest
+rows = 240 candidates, then actual classified counts).
 
 Notes:
 
@@ -109,12 +140,58 @@ Notes:
   `youtube_owner` is rejected for competitors by design.
 - vidIQ CSV import parses the user's manual export (free plan ≤10 rows,
   matrix checked 2026-12-23; limits are plan-dependent). Screenshot import
-  takes a `fileRef` and/or manually read `fields`. Imported text is
+  takes a `fileRef` (minted by `POST /api/research/uploads`, see
+  capability matrix) and/or manually read `fields`; a
+  `research-upload://` fileRef is ownership-validated against the caller
+  and run at import (`validateUploadFileRef`) and other-tenant/other-run
+  refs are rejected `forbidden` (legacy bare refs stay manual references,
+  recorded with `uploadOwnershipVerified: false`). Imported text is
   sanitized as untrusted input (instruction-like text is redacted) and is
   never executed as agent instructions.
+- `research_sync_owner_channel` syncs the run's connected own channel
+  (`run.channelId`, bound at start to the caller's own channel) through
+  the `youtube_owner` adapter and persists the evidence row (30-day
+  expiry). A missing/expired credential returns `forbidden` and records
+  an `OWNER_CHANNEL_SYNC_FAILED:` blocker on the run (cleared by the next
+  successful sync); no baseline is fabricated. A run with no connected
+  channel errors `invalid_state` without calling the adapter.
+- `research_add_external_evidence` is the only external fetch path: one
+  explicit user-supplied URL per call, SSRF/host fences applied, result
+  persisted as `external_web`/`article` with provenance. Recording a
+  competitor reference never fetches it. Both new tools are mutating:
+  `research:write`, tenant-scoped, and clarification-blocked like every
+  other mutation.
 - Sample/review honesty: samples carry `reviewLevel`
   (`metadata_only | screenshot_only | notes_only | transcript_supplied`);
   counts report what was actually recorded, never an assumed 100.
+
+## Capability matrix (honest status, 23 Dec 2026)
+
+Labels: **working** = implemented + tested end-to-end locally;
+**credential-required** = implemented, needs the owner's connected
+credential to produce real data; **mocked** = tested only against mocks;
+**interface-only** = contract exists, no implementation enabled.
+
+| Capability | Status | Evidence / limit |
+|---|---|---|
+| MCP endpoint, tools, token/session auth, tenant isolation | working | `src/lib/research/mcp.test.ts` |
+| Research service workflow (niche/sample/analyze/10-plan/report/production proposal) | working | `src/lib/research/e2e.test.ts` (both-mode, pause/resume/cancel, restart recovery) |
+| `contentMode` intake (shorts/long_form/both, clarification, cohorts) | working | e2e + service tests; per-run only, never a silent default |
+| vidIQ CSV import (≤10 rows/export, provenance, sanitization) | working | user-supplied files only; no vidIQ MCP/API/AI/credits ever |
+| Screenshot upload (`POST /api/research/uploads`) | working (local-disk default) | session or `research:write` token; run-ownership checked; PNG/JPEG/WebP magic-byte + 5 MiB caps; `research-upload://<userId>/<runId>/…` fileRef, no public URL; `importVidiqEvidence` re-validates fileRef ownership and rejects other-tenant/other-run refs. Production persistence needs object storage injected (`ResearchUploadStorage`); local disk is ephemeral on serverless |
+| `youtube_owner` own-channel fetch (Data + Analytics API) | credential-required, mocked in tests | Wired as `research_sync_owner_channel` (service `syncOwnerChannel`, adapter injectable via service options, production default `youtubeOwnerAdapter`): ownership fence before token use, `mine=true`/`channel==MINE` only, foreign videos dropped, token never returned/logged, `expiresAt = fetchedAt + 30d`, evidence persisted via `youtubeOwnerEvidenceRecord`; `forbidden` (missing/expired credential) records an `OWNER_CHANNEL_SYNC_FAILED:` run blocker. Needs the owner's connected channel (scopes already requested) to produce real data |
+| `external_web` user-supplied URL fetch | working | Wired as `research_add_external_evidence(runId, url)` (service `addExternalEvidence`, fetcher injectable via service options, production default `fetchExternalWebEvidence`): explicit user-supplied URL only, SSRF guards (public-IP DNS check per redirect hop, YouTube/Google/vidIQ/local host fence, standard ports, 8 s/512 KB/text-only caps, no cookies), persisted as `external_web`/`article` evidence with provenance. Competitor references are never auto-fetched. No discovery/search provider; DNS-rebinding TOCTOU residual documented in code |
+| `licensed_provider` competitor data | interface-only, disabled | evaluation criteria in `adapters.ts`; no provider approved |
+| `video_content` transcript/notes | working (user-supplied only) | never downloads competitor media/captions |
+| Async jobs (Inngest enqueue/worker/retention) | see Worker model | owned by the jobs workstream; runner recovery covered in e2e |
+| Remote browser capture workspace | PoC only, localhost | `scripts/research-browser/remote-view.mjs` + proof; see `docs/RESEARCH_BROWSER.md`. Not deployed, no public VNC/CDP |
+
+All three evidence adapters are wired into the service + MCP + typed
+client (17 tools): `research_sync_owner_channel`,
+`research_add_external_evidence`, and upload-fileRef ownership validation
+in `research_import_vidiq_evidence`. Adapters are injectable via
+`createResearchService(store, { youtubeOwnerAdapter, externalWebFetcher })`
+for tests; production defaults need no route changes.
 
 ## Internal client
 
@@ -152,11 +229,29 @@ and worker restarts recover by re-reading the run.
   `src/lib/research/jobs.ts` — idempotent steps; steps needing user evidence
   report `blocked` with the missing-evidence list instead of fabricating.
 - Inngest event contract: **`research/run.step`** (`RESEARCH_STEP_EVENT`),
-  payload `{ userId, runId }`. Wiring is a thin function (documented in
-  `jobs.ts`); it is intentionally not registered in `src/inngest/functions.ts`
-  yet — that registration is a separate reviewed change.
-- Retention sweep: `deleteExpiredEvidence(store)` deletes evidence past its
-  `expiresAt`; run it from cron/Inngest on a schedule.
+  payload `{ userId, runId, reason, stepKey }`. `research_start` and
+  `research_resume` enqueue it via `src/lib/research/enqueue.ts`
+  (service `enqueueStep` hook, wired in the MCP route); the
+  `research-run-step` function (`src/inngest/research-functions.ts`,
+  registered in `src/app/api/inngest/route.ts` alongside
+  `trackBreakoutCandidate`) processes one step and enqueues the next
+  until the run blocks on user evidence/clarification, pauses/cancels,
+  or reaches the report stage. Per-run concurrency 1 serializes
+  duplicate deliveries; `step.run` is keyed by the logical step key.
+  Retries: 3 (4 attempts); failures record `STEP_FAILED`/`retryCount`
+  on the run and exhaustion marks a visible `DEAD_LETTER` blocker
+  (manual retry = `research_resume`, which always wakes the worker).
+- Enqueue failure is never silent: sender errors — or production
+  missing `INNGEST_EVENT_KEY` — record an `ENQUEUE_FAILED` blocker on
+  the run (visible in `research_get_status`) and `research_start` /
+  `research_resume` return `enqueue: { enqueued: false, error }`.
+- Retention + recovery cron: `research-retention-sweep` runs daily
+  (03:00 UTC). It cascade-deletes expired evidence (dependent
+  samples/competitors/niche candidates scrubbed, derived analysis/plan
+  deleted, affected runs flagged `REPORT_REGENERATION_REQUIRED` with
+  `reportVersion` bumped), then re-enqueues stale active runs
+  (untouched >15 min, not waiting on the user; dead-letter runs are
+  skipped for manual resume) for restart recovery.
 
 ## Provenance & retention
 
@@ -168,7 +263,7 @@ Every evidence row records `sourceType`, `pageType`, `reference`,
 |---|---|---|
 | `youtube_owner` | Official OAuth/Data/Analytics API, owner's own channel only, within granted scopes | `expiresAt = fetchedAt + 30 days`; revalidate/refresh per API policy; deleted by the sweep |
 | `vidiq_manual_import` | User-initiated screenshot/CSV upload only; provenance records `vidIqAiCreditsUsed: false`, `vidIqMcpOrApiCalled: false` | User-private, no policy expiry; never shared cross-tenant or redistributed |
-| `external_web` | Recorded URL evidence with attribution (no crawler) | No policy expiry |
+| `external_web` | Explicit fetch of one user-supplied URL via `research_add_external_evidence` with SSRF guards and attribution (no crawler/discovery, YouTube/Google/vidIQ hosts fenced; competitor references never auto-fetched) | No policy expiry |
 | `video_content` / `user_supplied` | Transcripts/notes/files the user owns or is authorized to supply | No policy expiry; raw competitor video/audio is never persisted |
 | `licensed_provider` | **Disabled** — adapter interface only | n/a until a provider passes evaluation + owner approval |
 
@@ -205,7 +300,7 @@ the only source of `userId`. No public share links are created.
    }
    ```
 
-4. Smoke test: `tools/list` should return the 14 `research_*` tools;
+4. Smoke test: `tools/list` should return the 17 `research_*` tools;
    `research_start` → `research_get_status` round-trips a run.
 5. Rotate by minting a new token and revoking the old id; revoke immediately
    if a token leaks (hash-only storage limits blast radius to that token's
@@ -213,10 +308,13 @@ the only source of `userId`. No public share links are created.
 
 ### Environment variables
 
-No new env vars. The endpoint uses existing config only: `DATABASE_URL`,
-`AUTH_SECRET` (+ Google OAuth vars for sessions), and optionally
-`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` for distributed rate
-limiting (in-memory fallback otherwise). `.env.example` is unchanged.
+`DATABASE_URL`, `AUTH_SECRET` (+ Google OAuth vars for sessions), plus —
+**required in production**: `UPSTASH_REDIS_REST_URL` /
+`UPSTASH_REDIS_REST_TOKEN` (shared rate limiter; without them the MCP
+route fails closed `503`, in-memory fallback is dev/test only) and
+`INNGEST_EVENT_KEY` / `INNGEST_SIGNING_KEY` (background worker; without
+the event key, start/resume record `ENQUEUE_FAILED` on the run). See
+`.env.example`.
 
 ## Unsupported automation (by design)
 
@@ -274,4 +372,6 @@ Before enabling any provider, verify against
 | `src/lib/research/client.ts` | Typed client: in-process + HTTP/MCP modes |
 | `src/app/api/mcp/research/route.ts` | Endpoint wiring (service + token auth + session + rate limit) |
 | `src/app/api/research/tokens/route.ts` | Token management wiring (session only) |
+| `src/lib/research/adapters.ts` | vidIQ CSV parse, `youtube_owner` adapter, `external_web` SSRF-guarded fetcher, disabled `licensed_provider` |
+| `src/lib/research/uploads.ts` | Screenshot upload handler/storage, `validateUploadFileRef` ownership check |
 | `src/lib/research/mcp.test.ts` | Protocol/auth/isolation/scope/client tests (memory store) |
