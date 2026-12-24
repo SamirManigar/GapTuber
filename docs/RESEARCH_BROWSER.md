@@ -7,6 +7,19 @@ records (screenshots/CSV the owner explicitly captures and imports) and
 orchestrates research jobs. Nothing here blocks the MCP, and screenshot /
 CSV upload remains a first-class fallback.
 
+> **Owner decision, 24 Dec 2026:** the frame/input relay stays **disabled
+> and localhost-only**. Do not host it, expose it, or spend more time on
+> hosted relay development. Initial competitor research uses the free
+> vidIQ extension with **user-operated CSV exports and screenshots** —
+> see [RESEARCH_EVIDENCE_CAPTURE.md](RESEARCH_EVIDENCE_CAPTURE.md).
+> Outstanding relay security findings are recorded below and remain
+> blockers for any future hosting decision.
+>
+> **Standing rule:** relay tokens/secrets, OAuth credentials, browser
+> profiles and cookies are **never** given to agents or subagents. That
+> custody rule is what keeps capture user-operated rather than automated
+> browsing.
+
 ## Hard boundaries (non-negotiable)
 
 - The owner manually signs in and manually navigates. No agent may
@@ -226,3 +239,65 @@ sign-in, no credits at any point.
 - If the owner ever stops using this profile, delete
   `~/workspace/gaptuber-research/browser-profile` to destroy the stored
   sign-in state.
+
+## Relay security findings (review 24 Dec 2026 — blockers for hosting)
+
+Reviewed: `scripts/research-browser/remote-view.mjs`, `launch.sh`,
+`proof-remote-view.mjs`, `fetch-vidiq.sh`. Relay was not run or exposed.
+
+**Headline:** the "no-navigation" property is an anti-automation design
+choice, not a security boundary against a token holder. There is no
+`/navigate` endpoint and no raw CDP passthrough, and browser-chrome
+shortcuts are effectively undeliverable (client/server never send
+modifier flags, so Ctrl+L/T/W and Alt+arrows cannot be synthesized;
+the frame is viewport-only so the omnibox is neither visible nor
+clickable; right/middle click, drag, scroll and clipboard paste are
+not implemented). But a token holder can navigate arbitrarily through
+page UI — click links, type, submit forms — including
+**programmatically** via `POST /input`. A leaked token therefore means
+scriptable control of the owner's signed-in page session for its TTL.
+
+Findings, ranked:
+
+1. **High — CDP is the real exposure.** With CDP enabled it is
+   unauthenticated full control on loopback: any local process,
+   including any agent/subagent with shell on the VM, can bypass the
+   relay entirely (evaluate JS, read cookies, navigate). Session
+   isolation vs other VM processes: none.
+2. **High — unbound bearer token.** HMAC-SHA256 + timing-safe compare +
+   scope + 10-minute expiry are correct, but the token is not bound to
+   user/session/run, has no `jti`/revocation, allows unlimited reuse
+   within TTL, travels in the URL query (history/proxy logs), and the
+   ephemeral secret/token are printed to stdout. Anyone with the secret
+   can mint arbitrary-TTL tokens.
+3. **Medium — no rate limiting / DoS controls** on frame capture,
+   inputs or auth failures; no request/CDP timeouts or connection caps.
+4. **Medium — no audit logging** of token mint, auth failures, frames
+   or inputs, undermining provability of "owner-operated, never
+   agent-driven".
+5. **Medium — no Host/Origin validation.** Loopback bind is hardcoded
+   (good); the unguessable token is the sole CSRF defense (adequate
+   today: no cookies, no CORS). Host+Origin checks become mandatory
+   if a tunnel/hosted route is ever added.
+6. **Medium — open key input** (any string ≤20 chars): `ContextMenu`
+   may open the page context menu; F-keys/`Meta` reach the page.
+   Needs an explicit key allowlist.
+7. **Medium — `fetch-vidiq.sh` unpacks unverified:** CRX3 signature
+   never checked, zip extraction has no path-traversal (zip-slip)
+   guard. Source is Google's official endpoint, so risk is low, not zero.
+8. **Gaps:** JS dialogs / permission prompts / file-chooser are blind
+   spots (blind path-typing could select a local file for upload);
+   downloads save into the profile with no policy; `target=_blank`
+   links open popups the relay never follows; `502` leaks raw error
+   messages; no automated relay tests (proof script only).
+
+**Required before any hosted enablement** (not scheduled — owner
+decision above): session-authenticated token minting bound to user+run
+with revocable `jti`, token out of URL, TTL cap; CDP isolated from all
+other VM processes/agents (dedicated OS user/netns, relay as sole
+client); rate limits + timeouts + connection caps; audit log of mint,
+auth failures and every input; key allowlist and explicit
+ContextMenu/dialog/download policy; Host/Origin validation + CSP;
+per-user profile isolation; CRX signature verification + zip-slip
+guard; relay unit tests in CI; standing rule that tokens/secrets never
+go to any agent.

@@ -4,6 +4,13 @@ Compliant niche / competitor-evidence / 10-video planning workflow exposed as
 a remote MCP server, plus a typed internal client so GapTuber agents and
 external agents (Muse) run the exact same service code.
 
+Related docs: [RESEARCH_EVIDENCE_CAPTURE.md](RESEARCH_EVIDENCE_CAPTURE.md)
+(manual free-vidIQ CSV/screenshot workflow) ·
+[RESEARCH_STAGING.md](RESEARCH_STAGING.md) (isolated non-production setup) ·
+[RESEARCH_ACCEPTANCE_TEST.md](RESEARCH_ACCEPTANCE_TEST.md) (first real
+research-run test) · [RESEARCH_BROWSER.md](RESEARCH_BROWSER.md) (relay
+disabled/localhost-only per owner decision 24 Dec 2026; security findings).
+
 **Compliance boundary (non-negotiable):** no automated browsing, scraping,
 playback or DOM/network extraction of YouTube; no vidIQ MCP/API/AI-Coach or
 credit-consuming vidIQ calls; YouTube Data/Analytics APIs only for the
