@@ -28,6 +28,7 @@ import {
 import {
     createMemoryRateLimiter, createResearchMcpRateLimiter,
 } from "@/lib/research/rate-limit";
+import { createPostgresRateLimiter } from "@/lib/research/rate-limit-postgres";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -52,7 +53,9 @@ function getHandler() {
                 return session?.user?.id ?? null;
             },
             // Production: shared Upstash limiter or 503 fail-closed.
-            // Dev/test only: per-process in-memory fallback.
+            // Staging opt-in (RESEARCH_RATE_LIMITER=postgres +
+            // RESEARCH_ENV=staging): Postgres bucket limiter on the
+            // isolated staging DB. Dev/test: in-memory fallback.
             rateLimit: createResearchMcpRateLimiter({
                 sharedLimiter: async (userId) => {
                     const result = await rateLimit(
@@ -65,6 +68,10 @@ function getHandler() {
                         ? "unavailable" as const
                         : result.allowed;
                 },
+                postgresLimiter: createPostgresRateLimiter({
+                    max: RESEARCH_MCP_RATE_LIMIT.max,
+                    windowMs: RESEARCH_MCP_RATE_LIMIT.windowMs,
+                }),
                 memoryLimiter: createMemoryRateLimiter(
                     RESEARCH_MCP_RATE_LIMIT.max,
                     RESEARCH_MCP_RATE_LIMIT.windowMs,

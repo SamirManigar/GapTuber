@@ -14,22 +14,24 @@ Related: [RESEARCH_MCP.md](RESEARCH_MCP.md) ·
 
 Branch: `feat/research-mcp-foundation` (remote `7dbab28`, local `09a8a5b`
 content). Migrations in scope: `0007_overconfident_darkhawk.sql`,
-`0008_research_content_mode.sql` (additive only; 0000–0008 validated on
-disposable Postgres, 161/161 tests).
+`0008_research_content_mode.sql`, `0009_rate_limit_buckets.sql`
+(additive only; 0000–0009 validated on disposable Postgres).
 
 ## 1. Staging database
 
 - [ ] Create a **separate** Postgres database/branch for staging (e.g. a
       Neon branch or local Postgres) — never point staging at production.
 - [ ] Set staging `DATABASE_URL` to it (secret store only, never in repo).
-- [ ] Apply migrations in order through `0008`:
+- [ ] Apply migrations in order through `0009` (owner approval required
+      before applying to the staging DB; none applied yet):
       `npm run db:migrate` (drizzle-kit, journal `drizzle/meta/_journal.json`).
 - [ ] Verify: 9 research tables from 0007 (`research_runs`,
       `niche_candidates`, `evidence_sources`, `competitor_references`,
       `video_samples`, `analysis_results`, `video_plans`,
       `production_manifests`, `research_tokens`) plus 0008 columns
       (`research_runs.content_mode`, `clarification_needed`,
-      `video_samples.format_class`, `duration_seconds`).
+      `video_samples.format_class`, `duration_seconds`) plus 0009
+      `rate_limit_buckets` table (Postgres rate limiter, §3).
 - [ ] Verify `npx drizzle-kit check` passes and regenerating produces
       no changes.
 - [ ] Rollback: additive-only, so rollback = drop the staging DB/branch
@@ -55,31 +57,71 @@ disposable Postgres, 161/161 tests).
       production mode records `ENQUEUE_FAILED` on the run and does not
       pretend to execute.
 
-## 3. Upstash Redis (shared rate limiter)
+## 3. Rate limiter — Upstash pending, PostgreSQL staging option
 
-- [ ] Create a **staging** Upstash Redis database (free tier; owner
-      approves creation) or reuse a non-production one.
-- [ ] Set `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`.
+Owner decision (24 Dec 2026): **do not create/modify Upstash yet** —
+first confirm whether production already consumes the one free Upstash
+database. Never share production Redis with staging; never add a
+payment method (it can convert existing free resources to paid).
+
+Two staging options, exactly one selected explicitly:
+
+**Option A — PostgreSQL limiter on the isolated staging DB (ready).**
+Fixed-window buckets in `rate_limit_buckets` (migration 0009), single
+atomic upsert per check, DB clock for window boundaries, fail-closed
+on DB error. Enable with BOTH:
+
+- `RESEARCH_RATE_LIMITER=postgres`
+- `RESEARCH_ENV=staging` (required because a staging deploy runs
+  `NODE_ENV=production`; without this marker the flag is refused)
+
+Production posture is unchanged and cannot be weakened by this flag:
+real production (`NODE_ENV=production`, no `RESEARCH_ENV=staging`)
+refuses `postgres` and fails closed `503` — production still requires
+Upstash. Unrecognised selector values also fail closed. Fixed window
+permits a boundary burst up to 2×120/min across a minute edge
+(Upstash sliding window does not); acceptable for staging only.
+Neon scale-to-zero adds no extra wake (the MCP request already needs
+the DB). Expired buckets: `cleanupExpiredRateLimitBuckets()` piggybacks
+the retention sweep.
+
+- [ ] Set both env vars in staging only; verify 120 req/min/user then
+      `429`; verify removing `RESEARCH_ENV` → `503` (refused), and
+      DB unreachable → `503`, never fail-open.
+
+**Option B — separate staging Upstash database** (only after prod-usage
+confirmation + owner approval; free tier has 1 database total, so if
+production consumes it this needs a separate free account — safest $0
+alternative — or Option A).
+
+- [ ] Set `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`
+      (staging DB only, never production keys).
 - [ ] Verify: MCP allows 120 req/min/user, then `429` + `Retry-After: 60`.
 - [ ] Fail-closed check (by design): production mode **without** Upstash
-      env → MCP route `503`; in-memory limiter is never consulted in
-      production. Upstash unreachable → `503` as well. Dev/test fallback
-      is in-memory and documented as such.
+      env and without the staging Postgres opt-in → MCP route `503`;
+      in-memory limiter is never consulted in production. Upstash
+      unreachable → `503` as well. Dev/test fallback is in-memory.
 
-## 4. Upload / object storage
+## 4. Upload / object storage — DEFERRED (owner decision 24 Dec 2026)
 
-- [ ] Default: local disk under `RESEARCH_UPLOAD_DIR` or
-      `<cwd>/.data/research-uploads`. Fine for single-instance staging;
-      **not** durable across serverless instances/redeploys.
-- [ ] For durable staging, inject an object-storage implementation at
-      the storage abstraction in `src/lib/research/uploads.ts`
+Supabase and persistent object storage are deferred. The first
+acceptance test uses **CSV + structured evidence imports only**;
+screenshot-file upload testing is a later requirement (see
+RESEARCH_ACCEPTANCE_TEST.md, "Later requirement"). No Vercel Hobby
+Blob (commercial SaaS), no R2 (payment-card/billing risk).
+
+- [ ] For the first acceptance run: no storage setup needed. Screenshot
+      *observations* are entered as structured fields via
+      `research_import_vidiq_evidence` (manually read scorecard values,
+      page type, observed-at) without uploading the image file.
+- [ ] Later, when storage is approved: inject an object-storage
+      implementation at the abstraction in `src/lib/research/uploads.ts`
       (fileRef scheme `research-upload://<userId>/<runId>/<uuid>.<ext>`
-      stays the same; ownership validation is above the storage layer).
-      Provider choice + any paid tier needs owner approval first.
-- [ ] Verify: `POST /api/research/uploads` accepts PNG/JPEG/WebP ≤5 MiB
-      (magic-byte sniffed), rejects other types/oversize, other-tenant
-      runId → `404`, and `research_import_vidiq_evidence` rejects
-      fileRefs belonging to another user/run.
+      and ownership validation stay the same), keep uploads private,
+      enforce user/tenant ownership, then run the deferred upload
+      checks (PNG/JPEG/WebP ≤5 MiB magic-byte sniffed, other-tenant
+      runId → `404`, foreign fileRef rejected). Local-disk default
+      (`RESEARCH_UPLOAD_DIR`) is single-instance only, not durable.
 
 ## 5. YouTube OAuth reconnect + owner-channel verification
 
@@ -154,7 +196,9 @@ client's schema, token via its secret store, never inline in a repo):
 | `DATABASE_URL` | staging DB provider | all persistence |
 | `INNGEST_EVENT_KEY` | staging Inngest app | enqueue run steps |
 | `INNGEST_SIGNING_KEY` | staging Inngest app | verify deliveries |
-| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | staging Upstash DB | shared rate limit (prod fail-closed without) |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | staging Upstash DB (Option B only) | shared rate limit (prod fail-closed without) |
+| `RESEARCH_RATE_LIMITER` | `postgres` (staging opt-in) or unset/`upstash` | rate-limiter selection, §3 |
+| `RESEARCH_ENV` | `staging` on staging deploy only | gates the Postgres limiter; never set in production |
 | `RESEARCH_UPLOAD_DIR` | staging host path (optional) | local-disk uploads |
 | `AUTH_GOOGLE_ID` / `AUTH_GOOGLE_SECRET` | Google Cloud OAuth client | sign-in + YouTube connect |
 | `AUTH_SECRET` | generated per environment | NextAuth session |
@@ -167,10 +211,12 @@ do not copy production payment credentials into staging.
 
 ## Final staging verification
 
-- [ ] Migrations 0007–0008 applied + verified; production DB untouched
+- [ ] Migrations 0007–0009 applied + verified; production DB untouched
 - [ ] Inngest functions + cron synced; start/pause/resume/retry proven
 - [ ] Rate limit + fail-closed 503 proven
-- [ ] Upload ownership + type/size caps proven
+- [ ] Rate limiter option proven (Postgres staging opt-in or Upstash);
+      production fail-closed posture re-verified
+- [ ] Upload ownership + type/size caps — DEFERRED with storage (§4)
 - [ ] Owner-channel sync returns own data only; wrong channel refused
 - [ ] Token mint/use/revoke/rotate proven; raw token nowhere in repo/logs
 - [ ] MCP initialize/list/call from Muse + internal client

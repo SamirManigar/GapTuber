@@ -690,6 +690,21 @@ export const researchTokens = pgTable("research_tokens", {
     index("research_tokens_user_idx").on(table.userId),
 ]);
 
+// Fixed-window rate-limit buckets for the opt-in PostgreSQL limiter
+// (staging only, RESEARCH_RATE_LIMITER=postgres; production still
+// requires Upstash — see src/lib/research/rate-limit.ts). One row per
+// (bucket key, window); increments are a single atomic upsert.
+export const rateLimitBuckets = pgTable("rate_limit_buckets", {
+    bucketKey: text("bucket_key").notNull(),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+    count: integer("count").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, (table) => [
+    uniqueIndex("rate_limit_buckets_key_window_unique")
+        .on(table.bucketKey, table.windowStart),
+    index("rate_limit_buckets_expires_idx").on(table.expiresAt),
+]);
+
 export type ResearchRun = typeof researchRuns.$inferSelect;
 export type NicheCandidate = typeof nicheCandidates.$inferSelect;
 export type EvidenceSource = typeof evidenceSources.$inferSelect;
